@@ -70,7 +70,6 @@ echo "Device: $THING_NAME"
 
 The last line prints your device name, for example `pai-edge-workshop-edge-participant01`.
 
-![Terminal: the commands read the stack outputs, save the device certificate, and print Device: pai-edge-workshop-edge-participant01](images/b1-device-identity.png)
 
 ::alert[The private key is your device's password to AWS. Keep it in `~/.greengrass/certs/` and don't share it.]{type=info}
 
@@ -112,7 +111,6 @@ env -u AWS_PROFILE -u AWS_ACCESS_KEY_ID -u AWS_SECRET_ACCESS_KEY -u AWS_SESSION_
 
 When it prints **`Launched Nucleus successfully.`**, Greengrass is running.
 
-![Terminal output showing Launching Nucleus and Launched Nucleus successfully](images/install-start-gg.png)
 
 **Leave this terminal open**: closing it stops your device. Open a new terminal tab (`Cmd+T` on macOS) for the next steps.
 
@@ -135,7 +133,6 @@ Your workstation now shows up in AWS IoT as a **Greengrass core device**, and th
 1. In the left menu, choose **Manage** → **Greengrass devices** → **Core devices**.
 1. Find your device, **`pai-edge-workshop-edge-<your-participant-id>`**. Its status should be **Healthy**.
 
-   ![AWS IoT Greengrass Core devices list, showing pai-edge-workshop-edge-participant01 with the status Healthy](images/b1-core-device-healthy.png)
 
 1. Choose the device name, then the **Components** tab. You should see **`com.workshop.EpisodeUploader`** and **`com.workshop.TeleopRecorder`**, both running. The recorder waits for your arm settings, which you add in B.3.
 ::::

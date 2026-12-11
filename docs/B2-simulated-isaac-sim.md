@@ -1,7 +1,6 @@
 
 **Choose this path if you don't have the SO-101 arm.** You'll drive a digital twin of the SO-101, built from its official URDF model, in **NVIDIA Isaac Sim** running on a GPU instance in your AWS account. You see and control it through a **remote desktop** in your browser. In **B.3** you record demonstration episodes as **MCAP** and upload them to the same S3 location the physical arm uses, so Part C works exactly the same.
 
-![The simulator's remote desktop in a browser: Isaac Sim shows the SO-101 arm on a table with a blue bowl and a red brick, and the SO-101 teleop panel reads Ready - press Enter to record](images/b2-isaac-sim-desktop.png)
 
 :::alert{type="info"}
 **How this differs from the physical path.** Isaac Sim needs a GPU, so it runs on an Amazon EC2 GPU instance, and that instance is your **edge device**. You connect it to AWS IoT Greengrass in step 3, with the same device identity from Part A that B.1 sets up on a workstation, so **you skip B.1**. In B.3, the `episode-uploader` component on the instance sends your episodes to `s3://<bucket>/raw-episodes/` and announces each one on the IoT topic you tested in Part A.
@@ -118,13 +117,10 @@ While the stack is in `CREATE_IN_PROGRESS`, the instance:
 
 **Check that the stack got an instance.** Open the [Auto Scaling groups](https://console.aws.amazon.com/ec2/home#AutoScalingGroups:) in the EC2 console, in the Region of `pai-isaac-sim`. The group `pai-isaac-sim-isaac-sim` shows **At desired capacity**, and its **Activity** tab shows **Successful** for **Launching a new EC2 instance**:
 
-![EC2 Auto Scaling groups: pai-isaac-sim-isaac-sim is at desired capacity](images/b2-asg-list.png)
 
-![Activity history of the group: launching a new EC2 instance, status Successful](images/b2-asg-activity.png)
 
 The instance then appears in the EC2 **Instances** list as **Running**, with the GPU instance type it got (here `g6.2xlarge`):
 
-![EC2 Instances list: pai-isaac-sim-isaac-sim, running, instance type g6.2xlarge, 3/3 checks passed](images/b2-instance-running.png)
 
 **Optional: follow the setup on the instance.**
 
@@ -137,17 +133,14 @@ The instance then appears in the EC2 **Instances** list as **Running**, with the
 
    The log shows six steps, from `== 1/6` to `== 6/6`. At first, the instance checks its GPU and Docker, fetches the SO-101 model, and pulls the Isaac Sim image:
 
-   ![Setup log: the GPU (NVIDIA L4) and Docker are checked, then step 2/6 fetches the SO-101 model and step 3/6 pulls the Isaac Sim image](images/b2-bootstrap-log-start.png)
 
    A few minutes later, it installs the remote desktop and its proxy, installs the services (5/6), and starts Isaac Sim (6/6):
 
-   ![Setup log later: nginx is set up for the remote desktop, step 5/6 installs the pai-sim services, and step 6/6 starts Isaac Sim](images/b2-bootstrap-log-steps.png)
 
 1. Press `Ctrl+C` to stop following the log. The setup continues.
 
 When the stack status is **CREATE_COMPLETE**, the simulator is ready:
 
-![CloudFormation Stacks list: pai-isaac-sim, CREATE_COMPLETE](images/b2-stack-complete.png)
 
 ---
 
@@ -165,7 +158,6 @@ The simulator instance is your **edge device**. In this step you register it as 
 
 The script takes about **3 to 5 minutes**. It installs Java and Greengrass, registers the instance with your Part A device identity, and deploys the uploader. When it prints **EpisodeUploader is RUNNING**, the instance is ready.
 
-![Terminal: greengrass-setup.sh runs its four steps and ends with EpisodeUploader is RUNNING; new episodes in /opt/pai-sim/episodes upload automatically](images/b2-greengrass-setup.png)
 
 To check it, open the [AWS IoT console](https://console.aws.amazon.com/iot/home) in the Region of your Part A stack (your workshop Region), and choose **Manage**, **Greengrass devices**, then **Core devices**. Your device, named like the **IoTThingName** output of your Part A stack, shows the status **Healthy**.
 
@@ -199,21 +191,18 @@ Or, in a terminal (`SIM_REGION` is the Region of `pai-isaac-sim`, set in step 2)
 1. Paste it into a terminal where your AWS credentials are set up (A.1), and press **Enter**. The command already contains the right Region.
 1. It prints `Starting session with SessionId: ...`, `Port 8080 opened for sessionId ...`, then `Waiting for connections...`. **Keep this terminal open** while you use the simulator: closing it closes the tunnel.
 
-   ![Terminal: the tunnel command prints Starting session, Port 8080 opened, and Waiting for connections](images/b2-tunnel.png)
 
 ### c. Sign in to the desktop
 
 1. Open **http://localhost:8080** in your browser (`http`, not `https`). The page goes through your encrypted Session Manager tunnel.
 1. Sign in with the username **`ubuntu`** and your password from step a.
 
-   ![Amazon DCV sign-in page at localhost:8080, with the username ubuntu](images/b2-dcv-signin.png)
 
 1. The desktop opens with the simulator in a Chrome window named **web-viewer**. Wait a few seconds for the stream: you'll see the SO-101 on a table, a red brick, a blue bowl, and a **SO-101 teleop** panel that reads **Ready - press Enter to record**.
 
    If the window still says **Waiting for stream** after a minute, click inside it and press **Ctrl+R** to reload it (Ctrl, also on a Mac). If that doesn't help, see **Troubleshooting**.
 1. **Click once inside the 3D view** so it receives your key presses. Clicking doesn't select or move anything: the scene objects are locked, and Isaac Sim's own keyboard shortcuts are turned off, so only the keys below do anything.
 
-![The remote desktop at localhost:8080: the web-viewer window shows the SO-101 arm, the blue bowl, the red brick and the SO-101 teleop panel reading Ready - press Enter to record](images/b2-desktop-localhost.png)
 
 Use the mouse to look around: drag with the right button to orbit, scroll to zoom. To see more of the scene, use the full-screen button in the desktop's toolbar.
 

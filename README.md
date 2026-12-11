@@ -29,7 +29,7 @@ and publish it to the Hugging Face Hub.
 | `simulation/isaac-sim/` | Optional Part B path: SO-101 in NVIDIA Isaac Sim on EC2, with its own CloudFormation template |
 | `scripts/` | `build-assets.sh`, which builds `dist/workshop-assets.zip` |
 | `dist/` | `workshop-assets.zip`, the bundle the stack downloads (its SHA-256 is pinned in `template.yaml`) |
-| `docs/` | The [user guide](docs/USER_GUIDE.md), the workstation (B.1) and simulator (B.2) pages of the workshop, and their images |
+| `docs/` | The [user guide](docs/USER_GUIDE.md), the workstation (B.1) and simulator (B.2) pages of the workshop (without their screenshots), and the architecture diagrams |
 | `tests/` | Tests that run without hardware or AWS |
 
 ## Prerequisites
