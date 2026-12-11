@@ -1,0 +1,1990 @@
+# Physical AI Workshop – Edge Data Ingestion & Preparation.
+# Deployment steps, prerequisites and parameters: see README.md ("Deploying template.yaml").
+
+AWSTemplateFormatVersion: '2010-09-09'
+Description: >-
+  Physical AI Workshop – Edge Data Ingestion & Preparation infrastructure.
+  Provisions S3, IoT Core, Greengrass V2 IAM roles, SageMaker resources,
+  and an IoT Rule for metadata routing.
+
+# Parameters
+Parameters:
+  ParticipantId:
+    Type: String
+    Default: participant01
+    AllowedPattern: '^[a-z0-9]{1,20}$'
+    ConstraintDescription: Lowercase letters and digits only, up to 20 characters.
+    Description: Unique identifier for the workshop participant (used to namespace resources).
+
+  ProjectPrefix:
+    Type: String
+    Default: pai-edge-workshop
+    AllowedPattern: '^[a-z0-9][a-z0-9\-]*[a-z0-9]$'
+    ConstraintDescription: Must be lowercase alphanumeric with hyphens only (no uppercase).
+    Description: Prefix for all resource names (must be lowercase for S3 compatibility).
+
+  WorkshopVersion:
+    Type: String
+    Default: 1.0.6
+    AllowedPattern: '^[0-9]+\.[0-9]+\.[0-9]+$'
+    Description: >-
+      Version of the workshop assets. Used as the Greengrass component version and the
+      processing image tag. Bump it when the assets bundle changes.
+  # Where the stack gets workshop-assets.zip. Participants keep the defaults: the zip is
+  # downloaded from AssetsUrl. For events, you can set AssetsBucketName to use your own bucket.
+  AssetsUrl:
+    Type: String
+    Default: https://github.com/aws-samples/sample-physical-ai-edge-data-ingestion-and-preparation/releases/download/v1.0.6/workshop-assets.zip
+    AllowedPattern: '^https://\S+$'
+    Description: HTTPS link to workshop-assets.zip. Used when AssetsBucketName is empty. Keep the default.
+  AssetsBucketName:
+    Type: String
+    Default: ''
+    Description: >-
+      Optional. S3 bucket holding workshop-assets.zip, instead of AssetsUrl
+      Leave empty unless you host the file in your own bucket.
+  AssetsBucketPrefix:
+    Type: String
+    Default: ''
+    Description: Optional. Folder of workshop-assets.zip in AssetsBucketName, with or without a trailing /. Leave empty.
+  InstanceType:
+    Type: String
+    Default: ml.m5.xlarge
+    Description: SageMaker processing instance type for the conversion job.
+
+  DeploySageMakerStudio:
+    Type: String
+    Default: 'true'
+    AllowedValues:
+      - 'true'
+      - 'false'
+    Description: >-
+      Create a SageMaker Studio domain + user profile so participants can run
+      and monitor the conversion pipeline from the console (Part C.1).
+
+# SHA-256 of workshop-assets.zip: the stack refuses any other file (scripts/build-assets.sh keeps it
+# in sync). A mapping, not a parameter: a stack update with a new template uses the new value.
+Mappings:
+  Assets:
+    Bundle:
+      Sha256: 258ef49d94cdbc7c25b2e72cc80ec3c809e7543954fd05864559b14c782057d9
+
+# Conditions
+Conditions:
+  CreateStudio: !Equals [!Ref DeploySageMakerStudio, 'true']
+  HasAssetsBucket: !Not [!Equals [!Ref AssetsBucketName, '']]
+
+# IAM: every role below uses a custom inline policy limited to this workshop's resources. AWS managed
+# policies for these services (AmazonSageMakerFullAccess, AWSLambdaBasicExecutionRole, ...) cover every
+# resource of the service in the account, and the roles must not be able to re-create log groups after
+# the stack deletes them. The one managed policy is AmazonSSMManagedInstanceCore, in the simulator stack.
+# Resources
+Resources:
+
+  # 1. S3 Bucket – Data Landing Zone
+  McapDataBucket:
+    Type: AWS::S3::Bucket
+    Properties:
+      # Fixed name with the account ID: at Workshop Studio events, the participant policy only lets
+      # participants create the simulator stack from this bucket's
+      # assets/isaac-sim-stack.yaml, and the account ID ties that URL to their own account.
+      BucketName: !Sub '${ProjectPrefix}-${AWS::AccountId}-${AWS::Region}'
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault:
+              SSEAlgorithm: AES256
+      OwnershipControls:
+        Rules:
+          - ObjectOwnership: BucketOwnerEnforced
+      VersioningConfiguration:
+        Status: Enabled
+      LifecycleConfiguration:
+        Rules:
+          - Id: TransitionToIntelligentTiering
+            Status: Enabled
+            Transitions:
+              - TransitionInDays: 30
+                StorageClass: INTELLIGENT_TIERING
+      Tags:
+        - Key: Project
+          Value: PhysicalAIWorkshop
+        - Key: ManagedBy
+          Value: CloudFormation
+
+  McapDataBucketPolicy:
+    Type: AWS::S3::BucketPolicy
+    Properties:
+      Bucket: !Ref McapDataBucket
+      PolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Sid: AllowGreengrassAndSageMakerAccess
+            Effect: Allow
+            Principal:
+              AWS:
+                - !GetAtt GreengrassTokenExchangeRole.Arn
+                - !GetAtt SageMakerExecutionRole.Arn
+            Action:
+              - s3:GetObject
+              - s3:PutObject
+              - s3:ListBucket
+            Resource:
+              - !GetAtt McapDataBucket.Arn
+              - !Sub '${McapDataBucket.Arn}/*'
+          # assets/ holds the simulator template and helper files, which the instance runs as root and
+          # you deploy with IAM capabilities; components/ holds the Greengrass component code that
+          # runs on the edge device. Only the stack's own Lambda roles may change or remove
+          # them: not the device role, not SageMaker, and not other principals in the account.
+          - Sid: ProtectWorkshopAssets
+            Effect: Deny
+            Principal: '*'
+            Action:
+              - s3:PutObject
+              - s3:DeleteObject
+              - s3:DeleteObjectVersion
+            Resource:
+              - !Sub '${McapDataBucket.Arn}/assets/*'
+              - !Sub '${McapDataBucket.Arn}/components/*'
+            Condition:
+              ArnNotEquals:
+                aws:PrincipalArn:
+                  - !GetAtt WorkshopAssetsRole.Arn
+                  - !GetAtt BucketCleanupLambdaRole.Arn
+          - Sid: DenyInsecureTransport
+            Effect: Deny
+            Principal: '*'
+            Action: 's3:*'
+            Resource:
+              - !GetAtt McapDataBucket.Arn
+              - !Sub '${McapDataBucket.Arn}/*'
+            Condition:
+              Bool:
+                aws:SecureTransport: 'false'
+
+  # 1b. Empty the versioned bucket on stack delete, so it can be removed (C.3).
+  # Each helper Lambda logs to a stack-owned log group; its role has no
+  # logs:CreateLogGroup, so a late log line can't re-create the group after delete.
+  BucketCleanupLambdaRole:
+    Type: AWS::IAM::Role
+    Properties:
+      # RoleName auto-generated by CloudFormation to stay within IAM's 64-char limit.
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: lambda.amazonaws.com
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: BucketCleanupPolicy
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action:
+                  - s3:ListBucket
+                  - s3:ListBucketVersions
+                Resource: !GetAtt McapDataBucket.Arn
+              - Effect: Allow
+                Action:
+                  - s3:DeleteObject
+                  - s3:DeleteObjectVersion
+                Resource: !Sub '${McapDataBucket.Arn}/*'
+              - Effect: Allow
+                Action:
+                  - logs:CreateLogStream
+                  - logs:PutLogEvents
+                Resource: !Sub 'arn:aws:logs:${AWS::Region}:${AWS::AccountId}:log-group:/${ProjectPrefix}/lambda/*'
+      Tags:
+        - Key: Project
+          Value: PhysicalAIWorkshop
+        - Key: ManagedBy
+          Value: CloudFormation
+
+  BucketCleanupLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub '/${ProjectPrefix}/lambda/${ProjectPrefix}-bucket-cleanup-${ParticipantId}'
+      RetentionInDays: 7
+
+  BucketCleanupFunction:
+    Type: AWS::Lambda::Function
+    Properties:
+      FunctionName: !Sub '${ProjectPrefix}-bucket-cleanup-${ParticipantId}'
+      LoggingConfig:
+        LogGroup: !Ref BucketCleanupLogGroup
+      Runtime: python3.12
+      Handler: index.handler
+      Timeout: 300
+      Role: !GetAtt BucketCleanupLambdaRole.Arn
+      Tags:
+        - Key: Project
+          Value: PhysicalAIWorkshop
+        - Key: ManagedBy
+          Value: CloudFormation
+      Code:
+        ZipFile: |
+          import boto3
+          import cfnresponse
+          import traceback
+
+          def handler(event, context):
+              try:
+                  if event['RequestType'] == 'Delete':
+                      bucket = boto3.resource('s3').Bucket(
+                          event['ResourceProperties']['BucketName'])
+                      # Delete all versions + delete markers, then any
+                      # remaining current objects.
+                      bucket.object_versions.delete()
+                      bucket.objects.all().delete()
+                  cfnresponse.send(event, context, cfnresponse.SUCCESS, {})
+              except Exception as e:
+                  print(traceback.format_exc())
+                  # Never block stack deletion on cleanup errors.
+                  cfnresponse.send(event, context, cfnresponse.SUCCESS, {'Error': str(e)})
+
+  BucketCleanup:
+    Type: Custom::BucketCleanup
+    Properties:
+      ServiceToken: !GetAtt BucketCleanupFunction.Arn
+      ServiceTimeout: 300
+      BucketName: !Ref McapDataBucket
+
+  # 2. AWS IoT Core Resources
+
+  # 2a. IoT Thing
+  IoTThing:
+    Type: AWS::IoT::Thing
+    Properties:
+      ThingName: !Sub '${ProjectPrefix}-edge-${ParticipantId}'
+      AttributePayload:
+        Attributes:
+          ParticipantId: !Ref ParticipantId
+          Project: PhysicalAIWorkshop
+
+  # 2b. IoT Thing Group
+  IoTThingGroup:
+    Type: AWS::IoT::ThingGroup
+    Properties:
+      ThingGroupName: !Sub 'PhysicalAIWorkshopDevices-${ParticipantId}'
+      ThingGroupProperties:
+        ThingGroupDescription: Workshop devices for Physical AI edge data ingestion
+        AttributePayload:
+          Attributes:
+            Project: PhysicalAIWorkshop
+
+  # 2c. IoT Policy. AWS IoT caps a policy at 2,048 characters, so statements are
+  # merged; every resource stays scoped to this device's own thing name.
+  IoTPolicy:
+    Type: AWS::IoT::Policy
+    Properties:
+      PolicyName: !Sub 'PhysicalAIWorkshopPolicy-${ParticipantId}'
+      PolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Sid: Connect
+            Effect: Allow
+            Action:
+              - iot:Connect
+            Resource:
+              # Trailing * : the Greengrass nucleus opens extra MQTT connections
+              # with suffixed client IDs (e.g. <thing>#2).
+              - !Sub 'arn:aws:iot:${AWS::Region}:${AWS::AccountId}:client/${ProjectPrefix}-edge-${ParticipantId}*'
+          # Greengrass core topics and the workshop topics
+          # physical-ai/<kind>/<thing>/..., so a device can't use another participant's topics.
+          - Sid: PublishReceive
+            Effect: Allow
+            Action:
+              - iot:Publish
+              - iot:Receive
+            Resource:
+              - !Sub 'arn:aws:iot:${AWS::Region}:${AWS::AccountId}:topic/$aws/things/${ProjectPrefix}-edge-${ParticipantId}/*'
+              - !Sub 'arn:aws:iot:${AWS::Region}:${AWS::AccountId}:topic/physical-ai/*/${ProjectPrefix}-edge-${ParticipantId}/*'
+          - Sid: Subscribe
+            Effect: Allow
+            Action:
+              - iot:Subscribe
+            Resource:
+              - !Sub 'arn:aws:iot:${AWS::Region}:${AWS::AccountId}:topicfilter/$aws/things/${ProjectPrefix}-edge-${ParticipantId}/*'
+              - !Sub 'arn:aws:iot:${AWS::Region}:${AWS::AccountId}:topicfilter/physical-ai/commands/${ProjectPrefix}-edge-${ParticipantId}/*'
+          - Sid: ShadowAndDiscover
+            Effect: Allow
+            Action:
+              - iot:GetThingShadow
+              - iot:UpdateThingShadow
+              - iot:DeleteThingShadow
+              - greengrass:Discover
+            Resource:
+              - !Sub 'arn:aws:iot:${AWS::Region}:${AWS::AccountId}:thing/${ProjectPrefix}-edge-${ParticipantId}'
+          # Greengrass core-device data plane actions; they don't support
+          # resource-level scoping (Greengrass V2 developer guide).
+          - Sid: GreengrassDataPlane
+            Effect: Allow
+            Action:
+              - greengrass:GetComponentVersionArtifact
+              - greengrass:GetDeploymentConfiguration
+              - greengrass:ResolveComponentCandidates
+              - greengrass:ListThingGroupsForCoreDevice
+            Resource: '*'
+          - Sid: AssumeRoleWithCertificate
+            Effect: Allow
+            Action:
+              - iot:AssumeRoleWithCertificate
+            Resource:
+              - !Sub 'arn:aws:iot:${AWS::Region}:${AWS::AccountId}:rolealias/PhysicalAITokenExchangeRoleAlias-${ParticipantId}'
+
+  # 2d. IoT certificate via Lambda (CFN can't generate keys); stored in Secrets Manager.
+
+  IoTCertificateLambdaRole:
+    Type: AWS::IAM::Role
+    Properties:
+      # RoleName intentionally omitted so CloudFormation auto-generates a
+      # unique name guaranteed to be <= 64 chars (avoids IAM length errors).
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: lambda.amazonaws.com
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: IoTCertificateLambdaPolicy
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Sid: IoTCertOps
+                Effect: Allow
+                # No iot:UpdateCertificate or iot:DeleteCertificate: certificate IDs aren't known in
+                # advance and certificates can't be tagged, so those would apply to every certificate in
+                # the account. On stack delete the certificate is only detached: it is left behind but
+                # can't be used (no thing, no policy, private key deleted). C.3 says how to delete it.
+                Action:
+                  - iot:AttachPolicy
+                  - iot:DetachPolicy
+                  - iot:AttachThingPrincipal
+                  - iot:DetachThingPrincipal
+                  - iot:ListTargetsForPolicy
+                  - iot:ListThingPrincipals
+                Resource:
+                  - !Sub 'arn:aws:iot:${AWS::Region}:${AWS::AccountId}:cert/*'
+                  - !Sub 'arn:aws:iot:${AWS::Region}:${AWS::AccountId}:thing/${ProjectPrefix}-edge-${ParticipantId}'
+                  - !Sub 'arn:aws:iot:${AWS::Region}:${AWS::AccountId}:policy/PhysicalAIWorkshopPolicy-${ParticipantId}'
+              # CreateKeysAndCertificate has no resource-level permissions.
+              - Sid: IoTCreateCert
+                Effect: Allow
+                Action:
+                  - iot:CreateKeysAndCertificate
+                Resource: '*'
+              - Sid: SecretsManager
+                Effect: Allow
+                Action:
+                  - secretsmanager:CreateSecret
+                  - secretsmanager:DeleteSecret
+                  - secretsmanager:PutSecretValue
+                  - secretsmanager:TagResource
+                Resource: !Sub 'arn:aws:secretsmanager:${AWS::Region}:${AWS::AccountId}:secret:${ProjectPrefix}-${ParticipantId}-iot-credentials-*'
+              - Sid: Logs
+                Effect: Allow
+                Action:
+                  - logs:CreateLogStream
+                  - logs:PutLogEvents
+                Resource: !Sub 'arn:aws:logs:${AWS::Region}:${AWS::AccountId}:log-group:/${ProjectPrefix}/lambda/*'
+      Tags:
+        - Key: Project
+          Value: PhysicalAIWorkshop
+        - Key: ManagedBy
+          Value: CloudFormation
+
+  IoTCertificateLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub '/${ProjectPrefix}/lambda/${ProjectPrefix}-iot-certificate-${ParticipantId}'
+      RetentionInDays: 7
+
+  IoTCertificateFunction:
+    Type: AWS::Lambda::Function
+    Properties:
+      FunctionName: !Sub '${ProjectPrefix}-iot-certificate-${ParticipantId}'
+      LoggingConfig:
+        LogGroup: !Ref IoTCertificateLogGroup
+      Runtime: python3.12
+      Handler: index.handler
+      Timeout: 60
+      Role: !GetAtt IoTCertificateLambdaRole.Arn
+      Tags:
+        - Key: Project
+          Value: PhysicalAIWorkshop
+        - Key: ManagedBy
+          Value: CloudFormation
+      Code:
+        ZipFile: |
+          import boto3
+          import json
+          import cfnresponse
+          import traceback
+
+          iot = boto3.client('iot')
+          sm = boto3.client('secretsmanager')
+
+          def handler(event, context):
+              try:
+                  props = event['ResourceProperties']
+                  thing_name = props['ThingName']
+                  policy_name = props['PolicyName']
+                  secret_name = props['SecretName']
+
+                  if event['RequestType'] == 'Create':
+                      # Create keys and certificate
+                      resp = iot.create_keys_and_certificate(setAsActive=True)
+                      cert_arn = resp['certificateArn']
+                      cert_id = resp['certificateId']
+                      cert_pem = resp['certificatePem']
+                      private_key = resp['keyPair']['PrivateKey']
+
+                      # Attach policy to certificate
+                      iot.attach_policy(policyName=policy_name, target=cert_arn)
+
+                      # Attach certificate to thing
+                      iot.attach_thing_principal(thingName=thing_name, principal=cert_arn)
+
+                      # Store credentials in Secrets Manager
+                      sm.create_secret(
+                          Name=secret_name,
+                          Description=f'IoT certificate and private key for {thing_name}',
+                          SecretString=json.dumps({
+                              'certificateArn': cert_arn,
+                              'certificateId': cert_id,
+                              'certificatePem': cert_pem,
+                              'privateKey': private_key
+                          }),
+                          Tags=[
+                              {'Key': 'Project', 'Value': 'PhysicalAIWorkshop'},
+                              {'Key': 'ManagedBy', 'Value': 'CloudFormation'}
+                          ]
+                      )
+
+                      cfnresponse.send(event, context, cfnresponse.SUCCESS, {
+                          'CertificateArn': cert_arn,
+                          'CertificateId': cert_id,
+                          'SecretName': secret_name
+                      }, physicalResourceId=cert_id)
+
+                  elif event['RequestType'] == 'Delete':
+                      cert_id = event.get('PhysicalResourceId', '')
+                      if cert_id and len(cert_id) == 64:
+                          cert_arn = f"arn:aws:iot:{boto3.session.Session().region_name}:{props.get('AccountId', '')}:cert/{cert_id}"
+                          try:
+                              iot.detach_thing_principal(thingName=thing_name, principal=cert_arn)
+                          except Exception:
+                              pass
+                          try:
+                              iot.detach_policy(policyName=policy_name, target=cert_arn)
+                          except Exception:
+                              pass
+                          # The certificate itself is kept: deleting it would need permissions on every
+                          # certificate in the account. Detached, it allows nothing (see C.3).
+                          print(f'Detached certificate {cert_id}; delete it yourself (C.3)')
+                      # Also detach any other cert (e.g. made by hand): attached principals block deletion.
+                      try:
+                          for principal in iot.list_thing_principals(thingName=thing_name).get('principals', []):
+                              print(f'Detaching {principal} from thing {thing_name}')
+                              iot.detach_thing_principal(thingName=thing_name, principal=principal)
+                      except Exception:
+                          print(traceback.format_exc())
+                      try:
+                          for target in iot.list_targets_for_policy(policyName=policy_name).get('targets', []):
+                              print(f'Detaching policy {policy_name} from {target}')
+                              iot.detach_policy(policyName=policy_name, target=target)
+                      except Exception:
+                          print(traceback.format_exc())
+                      # Delete secret
+                      try:
+                          sm.delete_secret(SecretId=secret_name, ForceDeleteWithoutRecovery=True)
+                      except Exception:
+                          pass
+                      cfnresponse.send(event, context, cfnresponse.SUCCESS, {})
+
+                  else:
+                      # Update – no-op, return existing attributes
+                      cert_id = event.get('PhysicalResourceId', '')
+                      cfnresponse.send(event, context, cfnresponse.SUCCESS, {
+                          'CertificateId': cert_id
+                      }, physicalResourceId=cert_id)
+
+              except Exception as e:
+                  print(traceback.format_exc())
+                  cfnresponse.send(event, context, cfnresponse.FAILED, {
+                      'Error': str(e)
+                  })
+
+  IoTCertificateCustomResource:
+    Type: Custom::IoTCertificate
+    DependsOn:
+      - IoTThing
+      - IoTPolicy
+    Properties:
+      ServiceToken: !GetAtt IoTCertificateFunction.Arn
+      ServiceTimeout: 300
+      ThingName: !Sub '${ProjectPrefix}-edge-${ParticipantId}'
+      PolicyName: !Sub 'PhysicalAIWorkshopPolicy-${ParticipantId}'
+      SecretName: !Sub '${ProjectPrefix}-${ParticipantId}-iot-credentials'
+      AccountId: !Ref 'AWS::AccountId'
+
+  # 2e. IoT Role Alias
+  IoTRoleAlias:
+    Type: AWS::IoT::RoleAlias
+    Properties:
+      RoleAlias: !Sub 'PhysicalAITokenExchangeRoleAlias-${ParticipantId}'
+      RoleArn: !GetAtt GreengrassTokenExchangeRole.Arn
+      CredentialDurationSeconds: 3600
+
+  # 3. Greengrass V2 IAM Roles
+
+  # 3a. Token Exchange Role (used by GGv2 core device at runtime)
+  GreengrassTokenExchangeRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub 'PhysicalAIGreengrassTokenExchangeRole-${ParticipantId}'
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: credentials.iot.amazonaws.com
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: GreengrassV2TokenExchangePolicy
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Sid: S3McapDataAccess
+                Effect: Allow
+                Action:
+                  - s3:GetObject
+                  - s3:PutObject
+                Resource:
+                  - !Sub '${McapDataBucket.Arn}/*'
+              - Sid: S3ListBucket
+                Effect: Allow
+                Action:
+                  - s3:ListBucket
+                  # The nucleus calls GetBucketLocation before downloading a
+                  # component artifact; without it deployments fail with 403.
+                  - s3:GetBucketLocation
+                Resource:
+                  - !GetAtt McapDataBucket.Arn
+              - Sid: S3ComponentArtifacts
+                Effect: Allow
+                Action:
+                  - s3:GetObject
+                Resource:
+                  - !Sub '${McapDataBucket.Arn}/components/*'
+              - Sid: CloudWatchLogs
+                Effect: Allow
+                Action:
+                  - logs:CreateLogGroup
+                  - logs:CreateLogStream
+                  - logs:PutLogEvents
+                  - logs:DescribeLogStreams
+                Resource:
+                  - !Sub 'arn:aws:logs:${AWS::Region}:${AWS::AccountId}:log-group:/aws/greengrass/*'
+      Tags:
+        - Key: Project
+          Value: PhysicalAIWorkshop
+        - Key: ManagedBy
+          Value: CloudFormation
+
+  # 4. SageMaker Resources
+
+  # 4a. SageMaker Execution Role
+  SageMakerExecutionRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub 'PhysicalAIWorkshopSageMakerRole-${ParticipantId}'
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: sagemaker.amazonaws.com
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: SageMakerWorkshopPolicy
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Sid: S3FullAccessMcapBucket
+                Effect: Allow
+                Action:
+                  - s3:GetObject
+                  - s3:PutObject
+                  - s3:DeleteObject
+                  - s3:ListBucket
+                Resource:
+                  - !GetAtt McapDataBucket.Arn
+                  - !Sub '${McapDataBucket.Arn}/*'
+              # GetAuthorizationToken has no resource-level permissions.
+              - Sid: ECRAuth
+                Effect: Allow
+                Action:
+                  - ecr:GetAuthorizationToken
+                Resource: '*'
+              - Sid: ECRPull
+                Effect: Allow
+                Action:
+                  - ecr:BatchGetImage
+                  - ecr:GetDownloadUrlForLayer
+                  - ecr:BatchCheckLayerAvailability
+                Resource: !GetAtt ProcessingRepository.Arn
+              - Sid: CloudWatchLogs
+                Effect: Allow
+                Action:
+                  - logs:CreateLogGroup
+                  - logs:CreateLogStream
+                  - logs:PutLogEvents
+                  - logs:DescribeLogStreams
+                  - logs:GetLogEvents
+                Resource: !Sub 'arn:aws:logs:${AWS::Region}:${AWS::AccountId}:log-group:/aws/sagemaker/*'
+              # Read-only, for the Studio UI (many List/Search calls can't be resource-scoped).
+              - Sid: SageMakerReadOnly
+                Effect: Allow
+                Action:
+                  - sagemaker:List*
+                  - sagemaker:Describe*
+                  - sagemaker:Get*
+                  - sagemaker:Search
+                Resource: '*'
+              # Pipelines create and tag the processing jobs they run.
+              - Sid: SageMakerProcessingJobs
+                Effect: Allow
+                Action:
+                  - sagemaker:CreateProcessingJob
+                  - sagemaker:AddTags
+                Resource: !Sub 'arn:aws:sagemaker:${AWS::Region}:${AWS::AccountId}:*'
+              # Run, stop and retry only this participant's pipeline.
+              - Sid: RunWorkshopPipeline
+                Effect: Allow
+                Action:
+                  - sagemaker:StartPipelineExecution
+                  - sagemaker:StopPipelineExecution
+                  - sagemaker:RetryPipelineExecution
+                  - sagemaker:SendPipelineExecutionStepSuccess
+                Resource:
+                  - !Sub 'arn:aws:sagemaker:${AWS::Region}:${AWS::AccountId}:pipeline/${ProjectPrefix}-mcap-to-lerobot-${ParticipantId}'
+                  - !Sub 'arn:aws:sagemaker:${AWS::Region}:${AWS::AccountId}:pipeline/${ProjectPrefix}-mcap-to-lerobot-${ParticipantId}/*'
+              - Sid: ReadHuggingFaceSecret
+                Effect: Allow
+                Action:
+                  - secretsmanager:GetSecretValue
+                Resource:
+                  - !Ref HuggingFaceTokenSecret
+              - Sid: PassSelfToSageMaker
+                Effect: Allow
+                Action:
+                  - iam:PassRole
+                Resource:
+                  - !Sub 'arn:aws:iam::${AWS::AccountId}:role/PhysicalAIWorkshopSageMakerRole-${ParticipantId}'
+                Condition:
+                  StringEquals:
+                    iam:PassedToService: sagemaker.amazonaws.com
+      Tags:
+        - Key: Project
+          Value: PhysicalAIWorkshop
+        - Key: ManagedBy
+          Value: CloudFormation
+
+  # 4e. SageMaker Studio (C.1 console path). The VPC only holds the domain's storage.
+  StudioVpc:
+    Type: AWS::EC2::VPC
+    Condition: CreateStudio
+    Properties:
+      CidrBlock: 10.20.0.0/16
+      EnableDnsSupport: true
+      EnableDnsHostnames: true
+      Tags:
+        - Key: Name
+          Value: !Sub '${ProjectPrefix}-studio-${ParticipantId}'
+        - Key: Project
+          Value: PhysicalAIWorkshop
+
+  StudioSubnetA:
+    Type: AWS::EC2::Subnet
+    Condition: CreateStudio
+    Properties:
+      VpcId: !Ref StudioVpc
+      CidrBlock: 10.20.1.0/24
+      AvailabilityZone: !Select [0, !GetAZs '']
+      Tags:
+        - Key: Project
+          Value: PhysicalAIWorkshop
+
+  StudioSubnetB:
+    Type: AWS::EC2::Subnet
+    Condition: CreateStudio
+    Properties:
+      VpcId: !Ref StudioVpc
+      CidrBlock: 10.20.2.0/24
+      AvailabilityZone: !Select [1, !GetAZs '']
+      Tags:
+        - Key: Project
+          Value: PhysicalAIWorkshop
+
+  # Removes the EFS + NFS security groups SageMaker adds to the VPC (they block VPC
+  # deletion). Delete order: domain -> this cleanup -> VPC.
+  StudioCleanupLambdaRole:
+    Type: AWS::IAM::Role
+    Condition: CreateStudio
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: lambda.amazonaws.com
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: StudioCleanupPolicy
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action:
+                  - ec2:DescribeSubnets
+                  - ec2:DescribeSecurityGroups
+                Resource: '*'
+              - Effect: Allow
+                Action:
+                  - ec2:RevokeSecurityGroupIngress
+                  - ec2:RevokeSecurityGroupEgress
+                  - ec2:DeleteSecurityGroup
+                  # DeleteMountTarget also deletes the mount target's ENI as the caller.
+                  - ec2:DeleteNetworkInterface
+                Resource: '*'
+                Condition:
+                  ArnEquals:
+                    ec2:Vpc: !Sub 'arn:aws:ec2:${AWS::Region}:${AWS::AccountId}:vpc/${StudioVpc}'
+              - Effect: Allow
+                Action:
+                  - elasticfilesystem:DescribeFileSystems
+                  - elasticfilesystem:DescribeMountTargets
+                Resource: '*'
+              # Delete only the EFS volumes SageMaker created for a Studio domain.
+              - Effect: Allow
+                Action:
+                  - elasticfilesystem:DeleteMountTarget
+                  - elasticfilesystem:DeleteFileSystem
+                Resource: !Sub 'arn:aws:elasticfilesystem:${AWS::Region}:${AWS::AccountId}:file-system/*'
+                Condition:
+                  StringLike:
+                    aws:ResourceTag/ManagedByAmazonSageMakerResource: !Sub 'arn:aws:sagemaker:${AWS::Region}:${AWS::AccountId}:domain/*'
+              - Effect: Allow
+                Action:
+                  - logs:CreateLogStream
+                  - logs:PutLogEvents
+                Resource: !Sub 'arn:aws:logs:${AWS::Region}:${AWS::AccountId}:log-group:/${ProjectPrefix}/lambda/*'
+      Tags:
+        - Key: Project
+          Value: PhysicalAIWorkshop
+
+  StudioCleanupLogGroup:
+    Type: AWS::Logs::LogGroup
+    Condition: CreateStudio
+    Properties:
+      LogGroupName: !Sub '/${ProjectPrefix}/lambda/${ProjectPrefix}-studio-cleanup-${ParticipantId}'
+      RetentionInDays: 7
+
+  StudioCleanupFunction:
+    Type: AWS::Lambda::Function
+    Condition: CreateStudio
+    Properties:
+      FunctionName: !Sub '${ProjectPrefix}-studio-cleanup-${ParticipantId}'
+      LoggingConfig:
+        LogGroup: !Ref StudioCleanupLogGroup
+      Runtime: python3.12
+      Handler: index.handler
+      Timeout: 900
+      Role: !GetAtt StudioCleanupLambdaRole.Arn
+      Tags:
+        - Key: Project
+          Value: PhysicalAIWorkshop
+      Code:
+        ZipFile: |
+          import time, traceback
+          import boto3
+          import cfnresponse
+          from botocore.exceptions import ClientError
+
+          ec2 = boto3.client('ec2')
+          efs = boto3.client('efs')
+
+          def cleanup(vpc_id):
+              subnets = {s['SubnetId'] for s in ec2.describe_subnets(
+                  Filters=[{'Name': 'vpc-id', 'Values': [vpc_id]}])['Subnets']}
+              # EFS file systems with mount targets in this VPC (Studio home folders)
+              for page in efs.get_paginator('describe_file_systems').paginate():
+                  for fs in page['FileSystems']:
+                      fs_id = fs['FileSystemId']
+                      mts = efs.describe_mount_targets(FileSystemId=fs_id)['MountTargets']
+                      if not any(mt['SubnetId'] in subnets for mt in mts):
+                          continue
+                      print(f'Deleting EFS {fs_id} and {len(mts)} mount target(s)')
+                      for mt in mts:
+                          efs.delete_mount_target(MountTargetId=mt['MountTargetId'])
+                      for _ in range(120):
+                          if not efs.describe_mount_targets(FileSystemId=fs_id)['MountTargets']:
+                              break
+                          time.sleep(5)
+                      efs.delete_file_system(FileSystemId=fs_id)
+              # Security groups SageMaker created (they reference each other)
+              sgs = [g for g in ec2.describe_security_groups(
+                  Filters=[{'Name': 'vpc-id', 'Values': [vpc_id]}])['SecurityGroups']
+                  if g['GroupName'] != 'default']
+              for g in sgs:
+                  if g['IpPermissions']:
+                      ec2.revoke_security_group_ingress(GroupId=g['GroupId'], IpPermissions=g['IpPermissions'])
+                  if g['IpPermissionsEgress']:
+                      ec2.revoke_security_group_egress(GroupId=g['GroupId'], IpPermissions=g['IpPermissionsEgress'])
+              for g in sgs:
+                  for _ in range(60):  # ENIs from deleted mount targets take a moment to go
+                      try:
+                          ec2.delete_security_group(GroupId=g['GroupId'])
+                          print(f"Deleted security group {g['GroupId']}")
+                          break
+                      except ClientError as e:
+                          if e.response['Error']['Code'] != 'DependencyViolation':
+                              raise
+                          time.sleep(5)
+
+          def handler(event, context):
+              try:
+                  if event['RequestType'] == 'Delete':
+                      cleanup(event['ResourceProperties']['VpcId'])
+                  cfnresponse.send(event, context, cfnresponse.SUCCESS, {})
+              except Exception as e:
+                  print(traceback.format_exc())
+                  # Never block stack deletion; leftovers are reported in the log.
+                  cfnresponse.send(event, context, cfnresponse.SUCCESS, {'Error': str(e)})
+
+  StudioCleanup:
+    Type: Custom::StudioCleanup
+    Condition: CreateStudio
+    DependsOn:
+      - StudioSubnetA
+      - StudioSubnetB
+    Properties:
+      ServiceToken: !GetAtt StudioCleanupFunction.Arn
+      ServiceTimeout: 900
+      VpcId: !Ref StudioVpc
+
+  StudioDomain:
+    Type: AWS::SageMaker::Domain
+    Condition: CreateStudio
+    DependsOn:
+      - StudioCleanup
+    Properties:
+      DomainName: !Sub '${ProjectPrefix}-${ParticipantId}'
+      AuthMode: IAM
+      # Workshop simplification: Studio reaches the internet directly, so no NAT or
+      # VPC endpoints are needed. In production use VpcOnly with private subnets.
+      AppNetworkAccessType: PublicInternetOnly
+      VpcId: !Ref StudioVpc
+      SubnetIds:
+        - !Ref StudioSubnetA
+        - !Ref StudioSubnetB
+      DefaultUserSettings:
+        ExecutionRole: !GetAtt SageMakerExecutionRole.Arn
+        StudioWebPortal: ENABLED
+        DefaultLandingUri: 'studio::'
+      Tags:
+        - Key: Project
+          Value: PhysicalAIWorkshop
+        - Key: ManagedBy
+          Value: CloudFormation
+
+  StudioUserProfile:
+    Type: AWS::SageMaker::UserProfile
+    Condition: CreateStudio
+    Properties:
+      DomainId: !Ref StudioDomain
+      UserProfileName: !Ref ParticipantId
+      Tags:
+        - Key: Project
+          Value: PhysicalAIWorkshop
+
+  # 4c. HuggingFace token secret (C.2): placeholder until the participant fills it in.
+  HuggingFaceTokenSecret:
+    Type: AWS::SecretsManager::Secret
+    Properties:
+      Name: !Sub '${ProjectPrefix}-${ParticipantId}-hf-token'
+      Description: HuggingFace Hub access token for pushing LeRobot datasets
+      SecretString: !Sub '{"token": "REPLACE_WITH_YOUR_HF_TOKEN", "repo_id": "REPLACE_WITH_HF_USERNAME/${ParticipantId}-lerobot-dataset"}'
+      Tags:
+        - Key: Project
+          Value: PhysicalAIWorkshop
+        - Key: ManagedBy
+          Value: CloudFormation
+
+  # 4d. Conversion pipeline (C.1); its image is built by WorkshopAssets (section 9).
+  McapToLerobotPipeline:
+    Type: AWS::SageMaker::Pipeline
+    Properties:
+      PipelineName: !Sub '${ProjectPrefix}-mcap-to-lerobot-${ParticipantId}'
+      PipelineDescription: Converts MCAP episode recordings to LeRobot Dataset v3.0
+      RoleArn: !GetAtt SageMakerExecutionRole.Arn
+      PipelineDefinition:
+        PipelineDefinitionBody: !Sub
+          - |
+            {
+              "Version": "2020-12-01",
+              "Parameters": [
+                {"Name": "InputS3Uri",   "Type": "String", "DefaultValue": "s3://${Bucket}/raw-episodes/"},
+                {"Name": "OutputS3Uri",  "Type": "String", "DefaultValue": "s3://${Bucket}/lerobot-datasets/"},
+                {"Name": "HfSecretArn",  "Type": "String", "DefaultValue": "${SecretArn}"},
+                {"Name": "InstanceType", "Type": "String", "DefaultValue": "${Instance}"}
+              ],
+              "Steps": [
+                {
+                  "Name": "McapToLerobotConversion",
+                  "Type": "Processing",
+                  "Arguments": {
+                    "AppSpecification": {
+                      "ImageUri": "${Image}",
+                      "ContainerEntrypoint": ["python3", "/opt/ml/code/convert_mcap_to_lerobot.py"]
+                    },
+                    "RoleArn": "${RoleArn}",
+                    "ProcessingResources": {
+                      "ClusterConfig": {
+                        "InstanceCount": 1,
+                        "InstanceType": {"Get": "Parameters.InstanceType"},
+                        "VolumeSizeInGB": 50
+                      }
+                    },
+                    "ProcessingInputs": [
+                      {
+                        "InputName": "mcap-episodes",
+                        "S3Input": {
+                          "S3Uri": {"Get": "Parameters.InputS3Uri"},
+                          "LocalPath": "/opt/ml/processing/input",
+                          "S3DataType": "S3Prefix",
+                          "S3InputMode": "File"
+                        }
+                      }
+                    ],
+                    "ProcessingOutputConfig": {
+                      "Outputs": [
+                        {
+                          "OutputName": "lerobot-dataset",
+                          "S3Output": {
+                            "S3Uri": {"Get": "Parameters.OutputS3Uri"},
+                            "LocalPath": "/opt/ml/processing/output",
+                            "S3UploadMode": "EndOfJob"
+                          }
+                        }
+                      ]
+                    },
+                    "Environment": {
+                      "HF_SECRET_ARN": {"Get": "Parameters.HfSecretArn"},
+                      "AWS_DEFAULT_REGION": "${Region}"
+                    }
+                  }
+                }
+              ]
+            }
+          - Bucket: !Ref McapDataBucket
+            SecretArn: !Ref HuggingFaceTokenSecret
+            Instance: !Ref InstanceType
+            Image: !GetAtt WorkshopAssets.ImageUri
+            RoleArn: !GetAtt SageMakerExecutionRole.Arn
+            Region: !Ref 'AWS::Region'
+      Tags:
+        - Key: Project
+          Value: PhysicalAIWorkshop
+        - Key: ManagedBy
+          Value: CloudFormation
+
+  # 5. IoT Topic Rule – Episode Metadata to S3
+  IoTTopicRule:
+    Type: AWS::IoT::TopicRule
+    Properties:
+      # IoT Topic Rule names allow only alphanumerics and underscores (no hyphens).
+      RuleName: !Sub 'PhysicalAIEpisodeMetadata_${ParticipantId}'
+      TopicRulePayload:
+        # Only this participant's thing: physical-ai/episodes/<thing>/<episode-id>.
+        Sql: !Sub "SELECT * FROM 'physical-ai/episodes/${ProjectPrefix}-edge-${ParticipantId}/+'"
+        AwsIotSqlVersion: '2016-03-23'
+        RuleDisabled: false
+        Actions:
+          - S3:
+              BucketName: !Ref McapDataBucket
+              # topic(4) = episode id (IoT substitution template, not !Sub).
+              Key: "metadata/${topic(4)}/${timestamp()}.json"
+              RoleArn: !GetAtt IoTRuleRole.Arn
+
+  # IAM Role for IoT Rule to write to S3
+  IoTRuleRole:
+    Type: AWS::IAM::Role
+    Properties:
+      # RoleName auto-generated by CloudFormation to stay within IAM's 64-char limit.
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: iot.amazonaws.com
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: IoTRuleS3WritePolicy
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action:
+                  - s3:PutObject
+                Resource:
+                  - !Sub '${McapDataBucket.Arn}/metadata/*'
+      Tags:
+        - Key: Project
+          Value: PhysicalAIWorkshop
+        - Key: ManagedBy
+          Value: CloudFormation
+
+  # 6. Custom Resource – Retrieve IoT Data ATS Endpoint
+  IoTEndpointLambdaRole:
+    Type: AWS::IAM::Role
+    Properties:
+      # RoleName intentionally omitted so CloudFormation auto-generates a
+      # unique name guaranteed to be <= 64 chars (avoids IAM length errors).
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: lambda.amazonaws.com
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: IoTEndpointLambdaPolicy
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action:
+                  - iot:DescribeEndpoint
+                Resource: '*'
+              - Effect: Allow
+                Action:
+                  - logs:CreateLogStream
+                  - logs:PutLogEvents
+                Resource: !Sub 'arn:aws:logs:${AWS::Region}:${AWS::AccountId}:log-group:/${ProjectPrefix}/lambda/*'
+      Tags:
+        - Key: Project
+          Value: PhysicalAIWorkshop
+        - Key: ManagedBy
+          Value: CloudFormation
+
+  IoTEndpointLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub '/${ProjectPrefix}/lambda/${ProjectPrefix}-iot-endpoint-${ParticipantId}'
+      RetentionInDays: 7
+
+  IoTEndpointFunction:
+    Type: AWS::Lambda::Function
+    Properties:
+      FunctionName: !Sub '${ProjectPrefix}-iot-endpoint-${ParticipantId}'
+      LoggingConfig:
+        LogGroup: !Ref IoTEndpointLogGroup
+      Runtime: python3.12
+      Handler: index.handler
+      Timeout: 30
+      Role: !GetAtt IoTEndpointLambdaRole.Arn
+      Tags:
+        - Key: Project
+          Value: PhysicalAIWorkshop
+        - Key: ManagedBy
+          Value: CloudFormation
+      Code:
+        ZipFile: |
+          import boto3
+          import cfnresponse
+          import traceback
+
+          def handler(event, context):
+              try:
+                  if event['RequestType'] in ['Create', 'Update']:
+                      client = boto3.client('iot')
+                      response = client.describe_endpoint(endpointType='iot:Data-ATS')
+                      endpoint = response['endpointAddress']
+                      cfnresponse.send(event, context, cfnresponse.SUCCESS, {
+                          'Endpoint': endpoint
+                      })
+                  else:
+                      cfnresponse.send(event, context, cfnresponse.SUCCESS, {})
+              except Exception as e:
+                  print(traceback.format_exc())
+                  cfnresponse.send(event, context, cfnresponse.FAILED, {
+                      'Error': str(e)
+                  })
+
+  IoTEndpointCustomResource:
+    Type: Custom::IoTEndpoint
+    Properties:
+      ServiceToken: !GetAtt IoTEndpointFunction.Arn
+      ServiceTimeout: 300
+
+  # 7. Custom Resource – Add Thing to Thing Group. On stack delete, it also removes the
+  # Greengrass core device record, which Greengrass keeps after the IoT thing is deleted.
+  ThingGroupMembershipLambdaRole:
+    Type: AWS::IAM::Role
+    Properties:
+      # RoleName auto-generated by CloudFormation to stay within IAM's 64-char limit.
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: lambda.amazonaws.com
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: ThingGroupMembershipPolicy
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action:
+                  - iot:AddThingToThingGroup
+                  - iot:RemoveThingFromThingGroup
+                Resource:
+                  - !Sub 'arn:aws:iot:${AWS::Region}:${AWS::AccountId}:thing/${ProjectPrefix}-edge-${ParticipantId}'
+                  - !Sub 'arn:aws:iot:${AWS::Region}:${AWS::AccountId}:thinggroup/PhysicalAIWorkshopDevices-${ParticipantId}'
+              - Effect: Allow
+                Action: greengrass:DeleteCoreDevice
+                Resource: !Sub 'arn:aws:greengrass:${AWS::Region}:${AWS::AccountId}:coreDevices:${ProjectPrefix}-edge-${ParticipantId}'
+              - Effect: Allow
+                Action:
+                  - logs:CreateLogStream
+                  - logs:PutLogEvents
+                Resource: !Sub 'arn:aws:logs:${AWS::Region}:${AWS::AccountId}:log-group:/${ProjectPrefix}/lambda/*'
+      Tags:
+        - Key: Project
+          Value: PhysicalAIWorkshop
+        - Key: ManagedBy
+          Value: CloudFormation
+
+  ThingGroupMembershipLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub '/${ProjectPrefix}/lambda/${ProjectPrefix}-thing-group-membership-${ParticipantId}'
+      RetentionInDays: 7
+
+  ThingGroupMembershipFunction:
+    Type: AWS::Lambda::Function
+    Properties:
+      FunctionName: !Sub '${ProjectPrefix}-thing-group-membership-${ParticipantId}'
+      LoggingConfig:
+        LogGroup: !Ref ThingGroupMembershipLogGroup
+      Runtime: python3.12
+      Handler: index.handler
+      Timeout: 30
+      Role: !GetAtt ThingGroupMembershipLambdaRole.Arn
+      Tags:
+        - Key: Project
+          Value: PhysicalAIWorkshop
+        - Key: ManagedBy
+          Value: CloudFormation
+      Code:
+        ZipFile: |
+          import boto3
+          import cfnresponse
+          import traceback
+
+          def handler(event, context):
+              try:
+                  client = boto3.client('iot')
+                  thing_name = event['ResourceProperties']['ThingName']
+                  group_name = event['ResourceProperties']['ThingGroupName']
+
+                  if event['RequestType'] in ['Create', 'Update']:
+                      client.add_thing_to_thing_group(
+                          thingGroupName=group_name,
+                          thingName=thing_name
+                      )
+                  elif event['RequestType'] == 'Delete':
+                      try:
+                          client.remove_thing_from_thing_group(
+                              thingGroupName=group_name,
+                              thingName=thing_name
+                          )
+                      except Exception:
+                          print(traceback.format_exc())
+                      # Greengrass keeps the core device record after the thing is gone.
+                      try:
+                          boto3.client('greengrassv2').delete_core_device(coreDeviceThingName=thing_name)
+                          print(f'Deleted Greengrass core device {thing_name}')
+                      except Exception as e:
+                          print(f'No Greengrass core device removed: {e}')
+                  cfnresponse.send(event, context, cfnresponse.SUCCESS, {})
+              except Exception as e:
+                  print(traceback.format_exc())
+                  # Don't fail the stack on cleanup errors
+                  cfnresponse.send(event, context, cfnresponse.SUCCESS, {})
+
+  ThingGroupMembership:
+    Type: Custom::ThingGroupMembership
+    DependsOn:
+      - IoTThing
+      - IoTThingGroup
+    Properties:
+      ServiceToken: !GetAtt ThingGroupMembershipFunction.Arn
+      ServiceTimeout: 300
+      ThingName: !Sub '${ProjectPrefix}-edge-${ParticipantId}'
+      ThingGroupName: !Sub 'PhysicalAIWorkshopDevices-${ParticipantId}'
+
+  # 8. Greengrass deployment of the B.3 components to the thing group. WorkshopAssets
+  # publishes the component versions first.
+  WorkshopComponentDeployment:
+    Type: AWS::GreengrassV2::Deployment
+    DependsOn:
+      - ThingGroupMembership
+      - WorkshopAssets
+    Properties:
+      DeploymentName: !Sub '${ProjectPrefix}-edge-components-${ParticipantId}'
+      TargetArn: !GetAtt IoTThingGroup.Arn
+      Components:
+        com.workshop.TeleopRecorder:
+          ComponentVersion: !Ref WorkshopVersion
+          # The arm ports and camera come from <OutputDir>/recorder.json on the device (B.3).
+        com.workshop.EpisodeUploader:
+          ComponentVersion: !Ref WorkshopVersion
+          # Bucket + region injected so uploads work out of the box.
+          ConfigurationUpdate:
+            Merge: !Sub '{"BucketName":"${McapDataBucket}","Region":"${AWS::Region}"}'
+      DeploymentPolicies:
+        ComponentUpdatePolicy:
+          Action: NOTIFY_COMPONENTS
+          TimeoutInSeconds: 60
+        # DO_NOTHING: one failing component doesn't roll back the other.
+        FailureHandlingPolicy: DO_NOTHING
+      Tags:
+        Project: PhysicalAIWorkshop
+        ManagedBy: CloudFormation
+
+  # 9. Workshop assets (one workshop stack per account: component names are account-wide).
+  # WorkshopAssets copies workshop-assets.zip into the bucket, publishes the Greengrass
+  # components and builds the processing image with CodeBuild. Deleted with the stack.
+  ProcessingRepository:
+    Type: AWS::ECR::Repository
+    Properties:
+      RepositoryName: !Sub '${ProjectPrefix}-processing-${ParticipantId}'
+      EmptyOnDelete: true
+      # One tag per assets version (WorkshopVersion); bump it to publish a new image.
+      ImageTagMutability: IMMUTABLE
+      EncryptionConfiguration:
+        EncryptionType: KMS
+      ImageScanningConfiguration:
+        ScanOnPush: true
+      Tags:
+        - Key: Project
+          Value: PhysicalAIWorkshop
+
+  ImageBuildLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub '/${ProjectPrefix}/codebuild/${ProjectPrefix}-image-${ParticipantId}'
+      RetentionInDays: 7
+
+  ImageBuildRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: codebuild.amazonaws.com
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: ImageBuild
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action:
+                  - s3:GetObject
+                  - s3:GetObjectVersion
+                Resource: !Sub '${McapDataBucket.Arn}/assets/*'
+              - Effect: Allow
+                Action:
+                  - s3:GetBucketAcl
+                  - s3:GetBucketLocation
+                Resource: !GetAtt McapDataBucket.Arn
+              # GetAuthorizationToken has no resource-level permissions.
+              - Effect: Allow
+                Action: ecr:GetAuthorizationToken
+                Resource: '*'
+              - Effect: Allow
+                Action:
+                  - ecr:BatchCheckLayerAvailability
+                  - ecr:InitiateLayerUpload
+                  - ecr:UploadLayerPart
+                  - ecr:CompleteLayerUpload
+                  - ecr:PutImage
+                  - ecr:BatchGetImage
+                Resource: !GetAtt ProcessingRepository.Arn
+              - Effect: Allow
+                Action:
+                  - logs:CreateLogStream
+                  - logs:PutLogEvents
+                Resource: !GetAtt ImageBuildLogGroup.Arn
+      Tags:
+        - Key: Project
+          Value: PhysicalAIWorkshop
+
+  ImageBuildProject:
+    Type: AWS::CodeBuild::Project
+    Properties:
+      Name: !Sub '${ProjectPrefix}-image-${ParticipantId}'
+      ServiceRole: !GetAtt ImageBuildRole.Arn
+      TimeoutInMinutes: 20
+      Source:
+        Type: S3
+        Location: !Sub '${McapDataBucket}/assets/workshop-assets.zip'
+        BuildSpec: |
+          version: 0.2
+          phases:
+            build:
+              commands:
+                - aws ecr get-login-password | docker login --username AWS --password-stdin "${IMAGE_URI%%/*}"
+                - docker build -t "$IMAGE_URI" processing
+                - docker push "$IMAGE_URI"
+      Artifacts:
+        Type: NO_ARTIFACTS
+      Environment:
+        Type: LINUX_CONTAINER
+        ComputeType: BUILD_GENERAL1_SMALL
+        Image: aws/codebuild/amazonlinux-x86_64-standard:5.0
+        PrivilegedMode: true
+      LogsConfig:
+        CloudWatchLogs:
+          Status: ENABLED
+          GroupName: !Ref ImageBuildLogGroup
+      Tags:
+        - Key: Project
+          Value: PhysicalAIWorkshop
+
+  WorkshopAssetsLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub '/${ProjectPrefix}/lambda/${ProjectPrefix}-assets-${ParticipantId}'
+      RetentionInDays: 7
+
+  WorkshopAssetsRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: lambda.amazonaws.com
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: WorkshopAssets
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - !If
+                - HasAssetsBucket
+                - Effect: Allow
+                  Action: s3:GetObject
+                  Resource: !Sub 'arn:${AWS::Partition}:s3:::${AssetsBucketName}/${AssetsBucketPrefix}*'
+                - !Ref 'AWS::NoValue'
+              - Effect: Allow
+                Action:
+                  - s3:PutObject
+                  - s3:GetObject
+                Resource:
+                  - !Sub '${McapDataBucket.Arn}/assets/*'
+                  - !Sub '${McapDataBucket.Arn}/components/*'
+              - Effect: Allow
+                Action:
+                  - greengrass:CreateComponentVersion
+                  - greengrass:DescribeComponent
+                  - greengrass:GetComponent
+                  - greengrass:DeleteComponent
+                  - greengrass:ListComponentVersions
+                  - greengrass:TagResource
+                Resource:
+                  - !Sub 'arn:${AWS::Partition}:greengrass:${AWS::Region}:${AWS::AccountId}:components:com.workshop.*'
+              - Effect: Allow
+                Action:
+                  - codebuild:StartBuild
+                  - codebuild:BatchGetBuilds
+                Resource: !GetAtt ImageBuildProject.Arn
+              - Effect: Allow
+                Action:
+                  - logs:CreateLogStream
+                  - logs:PutLogEvents
+                Resource: !GetAtt WorkshopAssetsLogGroup.Arn
+      Tags:
+        - Key: Project
+          Value: PhysicalAIWorkshop
+
+  WorkshopAssetsFunction:
+    Type: AWS::Lambda::Function
+    Properties:
+      FunctionName: !Sub '${ProjectPrefix}-assets-${ParticipantId}'
+      LoggingConfig:
+        LogGroup: !Ref WorkshopAssetsLogGroup
+      Runtime: python3.12
+      Handler: index.handler
+      Timeout: 900
+      MemorySize: 512
+      Role: !GetAtt WorkshopAssetsRole.Arn
+      Tags:
+        - Key: Project
+          Value: PhysicalAIWorkshop
+      Code:
+        ZipFile: |
+          import hashlib, io, time, traceback, urllib.request, zipfile
+          import boto3
+          import cfnresponse
+
+          s3 = boto3.client('s3')
+          gg = boto3.client('greengrassv2')
+          cb = boto3.client('codebuild')
+          COMPONENTS = {'teleop-recorder': 'com.workshop.TeleopRecorder',
+                        'episode-uploader': 'com.workshop.EpisodeUploader'}
+
+          def arn(p, name, version):
+              return f"arn:aws:greengrass:{p['Region']}:{p['AccountId']}:components:{name}:versions:{version}"
+
+          RESULT = {}  # values the custom resource returns to the stack (read as GetAtt)
+          def stage(p):
+              bucket, ver = p['Bucket'], p['Version']
+              if p.get('SourceBucket'):
+                  prefix = p.get('SourcePrefix', '')
+                  key = (prefix.rstrip('/') + '/' if prefix.strip('/') else '') + 'workshop-assets.zip'
+                  print(f"Reading s3://{p['SourceBucket']}/{key}")
+                  try:
+                      src = s3.get_object(Bucket=p['SourceBucket'], Key=key)['Body'].read()
+                  except s3.exceptions.ClientError as e:
+                      code = e.response.get('Error', {}).get('Code', '')
+                      # S3 answers AccessDenied, not NoSuchKey, for a missing object when the caller can't list the bucket.
+                      raise RuntimeError(f"Can't read s3://{p['SourceBucket']}/{key} ({code}). Check that workshop-assets.zip "
+                                         'is uploaded at the top of the workshop assets (Workshop Studio: Credentials, then '
+                                         'aws s3 cp), before you create the event.') from e
+              else:
+                  print(f"Downloading {p['SourceUrl'].split('?')[0]}")
+                  with urllib.request.urlopen(p['SourceUrl'], timeout=60) as r:
+                      src = r.read()
+              sha = hashlib.sha256(src).hexdigest()
+              if sha != p['Sha256']:
+                  raise RuntimeError(f"workshop-assets.zip SHA-256 is {sha}, expected {p['Sha256']}: "
+                                     'wrong or modified file, or the template and zip versions differ')
+              print(f'SHA-256 verified: {sha}')
+              s3.put_object(Bucket=bucket, Key='assets/workshop-assets.zip', Body=src)
+              z = zipfile.ZipFile(io.BytesIO(src))
+              # B.2 simulator: its stack template, and the helper files its instance reads at boot.
+              sim = io.BytesIO()
+              with zipfile.ZipFile(sim, 'w', zipfile.ZIP_DEFLATED) as out:
+                  for f in z.namelist():
+                      if f.startswith(('simulator/sim/', 'simulator/scripts/')) and not f.endswith('/'):
+                          info = zipfile.ZipInfo(f[len('simulator/'):], date_time=(2020, 1, 1, 0, 0, 0))
+                          info.external_attr = (0o755 if f.endswith('.sh') else 0o644) << 16
+                          out.writestr(info, z.read(f), zipfile.ZIP_DEFLATED)
+              sim_zip = sim.getvalue()
+              sim_template = z.read('simulator/isaac-sim-stack.yaml')
+              # The simulator instance checks the helper files against this value (a stack output, not a file
+              # in the bucket), and you can check the template with the other one.
+              RESULT['SimulatorBundleSha256'] = hashlib.sha256(sim_zip).hexdigest()
+              RESULT['SimulatorTemplateSha256'] = hashlib.sha256(sim_template).hexdigest()
+              s3.put_object(Bucket=bucket, Key='assets/isaac-sim-assets.zip', Body=sim_zip)
+              s3.put_object(Bucket=bucket, Key='assets/isaac-sim-stack.yaml', Body=sim_template,
+                            ContentType='text/yaml')
+              for d, name in COMPONENTS.items():
+                  for f in z.namelist():
+                      if f.startswith(f'components/{d}/artifacts/') and f.endswith('.py'):
+                          key = f"components/{d}/artifacts/{name}/{ver}/{f.rsplit('/', 1)[1]}"
+                          s3.put_object(Bucket=bucket, Key=key, Body=z.read(f))
+                  recipe = (z.read(f'components/{d}/recipe.yaml').decode()
+                            .replace('{S3BucketName}', bucket).replace('{ComponentVersion}', ver)
+                            .replace('{Region}', p['Region']))
+                  try:
+                      gg.describe_component(arn=arn(p, name, ver))
+                      existing = gg.get_component(arn=arn(p, name, ver), recipeOutputFormat='YAML')['recipe'].decode()
+                      if f's3://{bucket}/' not in existing:
+                          raise RuntimeError(f'{name} {ver} already exists in this account for another stack. '
+                                             'Use one workshop stack per account, or another WorkshopVersion.')
+                      print(f'{name} {ver} already published')
+                  except gg.exceptions.ResourceNotFoundException:
+                      gg.create_component_version(inlineRecipe=recipe.encode(), tags={'Project': 'PhysicalAIWorkshop'})
+                      print(f'Published {name} {ver}')
+              for _ in range(60):
+                  states = [gg.describe_component(arn=arn(p, n, ver))['status']['componentState']
+                            for n in COMPONENTS.values()]
+                  if all(st == 'DEPLOYABLE' for st in states):
+                      break
+                  if 'FAILED' in states:
+                      raise RuntimeError(f'Component publishing failed: {states}')
+                  time.sleep(5)
+
+          def build(p, context):
+              image = f"{p['Repository']}:{p['Version']}"
+              b = cb.start_build(projectName=p['Project'], environmentVariablesOverride=[
+                  {'name': 'IMAGE_URI', 'value': image, 'type': 'PLAINTEXT'}])['build']
+              print(f"Started image build {b['id']}")
+              while context.get_remaining_time_in_millis() > 30000:
+                  b = cb.batch_get_builds(ids=[b['id']])['builds'][0]
+                  if b['buildStatus'] != 'IN_PROGRESS':
+                      break
+                  time.sleep(15)
+              if b['buildStatus'] != 'SUCCEEDED':
+                  raise RuntimeError(f"Image build {b['buildStatus']}: see CloudWatch log group {p['BuildLogGroup']}")
+              return image
+
+          def delete(p):
+              for name in COMPONENTS.values():
+                  a = arn(p, name, p['Version'])
+                  try:
+                      recipe = gg.get_component(arn=a, recipeOutputFormat='YAML')['recipe'].decode()
+                      if f"s3://{p['Bucket']}/" in recipe:
+                          gg.delete_component(arn=a)
+                          print(f'Deleted {a}')
+                  except gg.exceptions.ResourceNotFoundException:
+                      pass
+
+          def handler(event, context):
+              p = event['ResourceProperties']
+              try:
+                  if event['RequestType'] == 'Delete':
+                      try:
+                          delete(p)
+                      except Exception:
+                          print(traceback.format_exc())  # never block stack deletion
+                      cfnresponse.send(event, context, cfnresponse.SUCCESS, {})
+                      return
+                  stage(p)
+                  image = build(p, context)
+                  cfnresponse.send(event, context, cfnresponse.SUCCESS, {'ImageUri': image, **RESULT},
+                                   physicalResourceId=f"workshop-assets-{p['Version']}")
+              except Exception as e:
+                  print(traceback.format_exc())
+                  cfnresponse.send(event, context, cfnresponse.FAILED, {}, reason=str(e)[:400])
+
+  WorkshopAssets:
+    Type: Custom::WorkshopAssets
+    Properties:
+      ServiceToken: !GetAtt WorkshopAssetsFunction.Arn
+      ServiceTimeout: 900
+      SourceBucket: !Ref AssetsBucketName
+      SourcePrefix: !Ref AssetsBucketPrefix
+      SourceUrl: !Ref AssetsUrl
+      Sha256: !FindInMap [Assets, Bundle, Sha256]
+      Bucket: !Ref McapDataBucket
+      Version: !Ref WorkshopVersion
+      Region: !Ref 'AWS::Region'
+      AccountId: !Ref 'AWS::AccountId'
+      Repository: !GetAtt ProcessingRepository.RepositoryUri
+      Project: !Ref ImageBuildProject
+      BuildLogGroup: !Ref ImageBuildLogGroup
+
+  # 10a. Permissions boundary for the simulator's instance role (B.2).
+  # The deploy role below can create IAM roles, and CreateRole is only allowed with this policy as the
+  # role's boundary. A role's effective permissions are the overlap of its own policies and its
+  # boundary, so whatever template runs through the deploy role, the roles it creates can do no more
+  # than the simulator needs. It allows no IAM, EC2 or other management actions. Keep it in step with
+  # SimInstanceRole in simulation/isaac-sim/infra/isaac-sim-stack.yaml (a test checks the overlap).
+  SimulatorInstanceBoundary:
+    Type: AWS::IAM::ManagedPolicy
+    Properties:
+      ManagedPolicyName: !Sub '${ProjectPrefix}-simulator-boundary-${ParticipantId}'
+      Description: Permissions boundary for the Isaac Sim instance role. Allows only what the simulator needs.
+      PolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          # What the SSM Agent needs for Session Manager and Run Command. This is part of what the AWS
+          # managed policy AmazonSSMManagedInstanceCore grants: the boundary leaves out parameter reads
+          # (the instance reads no SSM parameters), and limits the agent's status updates to EC2
+          # instances and SSM documents in this account.
+          - Sid: SessionManagerAgent
+            Effect: Allow
+            Action:
+              - ssm:DescribeAssociation
+              - ssm:GetDeployablePatchSnapshotForInstance
+              - ssm:GetDocument
+              - ssm:DescribeDocument
+              - ssm:GetManifest
+              - ssm:ListAssociations
+              - ssm:ListInstanceAssociations
+              - ssm:PutInventory
+              - ssm:PutConfigurePackageResult
+              - ssmmessages:CreateControlChannel
+              - ssmmessages:CreateDataChannel
+              - ssmmessages:OpenControlChannel
+              - ssmmessages:OpenDataChannel
+              - ec2messages:AcknowledgeMessage
+              - ec2messages:DeleteMessage
+              - ec2messages:FailMessage
+              - ec2messages:GetEndpoint
+              - ec2messages:GetMessages
+              - ec2messages:SendReply
+            Resource: '*'
+          - Sid: SessionManagerAgentStatus
+            Effect: Allow
+            Action:
+              - ssm:UpdateInstanceInformation
+              - ssm:PutComplianceItems
+              - ssm:UpdateAssociationStatus
+              - ssm:UpdateInstanceAssociationStatus
+            Resource:
+              - !Sub 'arn:${AWS::Partition}:ec2:*:${AWS::AccountId}:instance/*'
+              - !Sub 'arn:${AWS::Partition}:ssm:*:${AWS::AccountId}:document/*'
+              - !Sub 'arn:${AWS::Partition}:ssm:*::document/*'
+          - Sid: UploadEpisodes
+            Effect: Allow
+            Action: [s3:PutObject, s3:GetObject]
+            Resource:
+              - !Sub '${McapDataBucket.Arn}/raw-episodes/*'
+              - !Sub '${McapDataBucket.Arn}/replayed-episodes/*'
+          - Sid: ReadWorkshopAssets
+            Effect: Allow
+            Action: s3:GetObject
+            Resource: !Sub '${McapDataBucket.Arn}/assets/*'
+          - Sid: ListEpisodes
+            Effect: Allow
+            Action: s3:ListBucket
+            Resource: !GetAtt McapDataBucket.Arn
+            Condition:
+              StringLike: { 's3:prefix': ['raw-episodes/*', 'raw-episodes/'] }
+          - Sid: DcvLicense
+            Effect: Allow
+            Action: s3:GetObject
+            Resource: !Sub 'arn:${AWS::Partition}:s3:::dcv-license.*/*'
+          # Only used by authors who link their own helper bundle (HelperBundleUrl).
+          - Sid: LinkedHelperBundle
+            Effect: Allow
+            Action: s3:GetObject
+            Resource: !Sub 'arn:${AWS::Partition}:s3:::*/*isaac-sim-assets.zip'
+          - Sid: DesktopAndDeviceSecrets
+            Effect: Allow
+            Action: secretsmanager:GetSecretValue
+            Resource:
+              - !Sub 'arn:${AWS::Partition}:secretsmanager:*:${AWS::AccountId}:secret:${ProjectPrefix}-sim-login-*'
+              - !Sub 'arn:${AWS::Partition}:secretsmanager:${AWS::Region}:${AWS::AccountId}:secret:${ProjectPrefix}-${ParticipantId}-iot-credentials-*'
+          - Sid: IoTEpisodes
+            Effect: Allow
+            Action: iot:Publish
+            Resource: !Sub 'arn:${AWS::Partition}:iot:${AWS::Region}:${AWS::AccountId}:topic/physical-ai/episodes/*'
+          - Sid: FindIotEndpoint
+            Effect: Allow
+            Action: iot:DescribeEndpoint
+            Resource: '*'
+          - Sid: SignalStack
+            Effect: Allow
+            Action: cloudformation:SignalResource
+            Resource: !Sub 'arn:${AWS::Partition}:cloudformation:*:${AWS::AccountId}:stack/pai-isaac-sim*/*'
+          - Sid: ReadWorkshopStack
+            Effect: Allow
+            Action: cloudformation:DescribeStacks
+            Resource: !Sub 'arn:${AWS::Partition}:cloudformation:${AWS::Region}:${AWS::AccountId}:stack/${AWS::StackName}/*'
+          - Sid: OwnDeviceOnly
+            Effect: Allow
+            Action:
+              - iot:RemoveThingFromThingGroup
+              - iot:DescribeThing
+              - iot:GetThingShadow
+              - iot:UpdateThingShadow
+              - iot:DeleteThingShadow
+              - greengrass:ListInstalledComponents
+              - greengrass:GetComponentVersionArtifact
+            Resource:
+              - !Sub 'arn:${AWS::Partition}:iot:${AWS::Region}:${AWS::AccountId}:thing/${ProjectPrefix}-edge-${ParticipantId}'
+              - !Sub 'arn:${AWS::Partition}:iot:${AWS::Region}:${AWS::AccountId}:thing/${ProjectPrefix}-edge-${ParticipantId}/*'
+              - !Sub 'arn:${AWS::Partition}:iot:${AWS::Region}:${AWS::AccountId}:thinggroup/PhysicalAIWorkshopDevices-${ParticipantId}'
+              - !Sub 'arn:${AWS::Partition}:greengrass:${AWS::Region}:${AWS::AccountId}:coreDevices:${ProjectPrefix}-edge-${ParticipantId}'
+              - !Sub 'arn:${AWS::Partition}:greengrass:${AWS::Region}:${AWS::AccountId}:components:com.workshop.*'
+              - !Sub 'arn:${AWS::Partition}:greengrass:${AWS::Region}:${AWS::AccountId}:deployments:*'
+          - Sid: GreengrassDeployments
+            Effect: Allow
+            Action: greengrass:CreateDeployment
+            Resource: '*'
+            Condition:
+              StringEquals:
+                aws:RequestedRegion: !Ref 'AWS::Region'
+          - Sid: DeploymentsAndJobs
+            Effect: Allow
+            Action: [iot:CreateJob, iot:DescribeJob, iot:UpdateJob, iot:CancelJob]
+            Resource: !Sub 'arn:${AWS::Partition}:iot:${AWS::Region}:${AWS::AccountId}:job/*'
+          - Sid: KeepStoppedInstance
+            Effect: Allow
+            Action: autoscaling:SuspendProcesses
+            Resource: !Sub 'arn:${AWS::Partition}:autoscaling:*:${AWS::AccountId}:autoScalingGroup:*:autoScalingGroupName/pai-isaac-sim*'
+  # 10. Service role for the simulator stack (B.2, digital twin path)
+  # CloudFormation uses this role to create and delete the pai-isaac-sim stack, so participants
+  # don't need EC2, Auto Scaling or IAM write permissions themselves. The participant policy only
+  # lets them pass this role together with the simulator template stored in assets/ (which only
+  # this stack can write), so the role can't run any other template.
+  SimulatorDeployRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub '${ProjectPrefix}-simulator-deploy-${ParticipantId}'
+      Description: CloudFormation service role for the pai-isaac-sim simulator stack (B.2).
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: cloudformation.amazonaws.com
+            Action: sts:AssumeRole
+            Condition:
+              StringEquals:
+                aws:SourceAccount: !Ref AWS::AccountId
+      Policies:
+        - PolicyName: SimulatorStack
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              # The simulator may run in another Region than this stack (GPU capacity), so these
+              # statements don't pin the Region. They are limited to this account and only cover
+              # what isaac-sim-stack.yaml creates. EC2 resource IDs are created by the stack, so the
+              # EC2 statements use the resource types rather than IDs.
+              # Describe calls have no resource-level permissions.
+              - Sid: Describe
+                Effect: Allow
+                Action:
+                  - ec2:Describe*
+                  - ec2:GetInstanceTypesFromInstanceRequirements
+                  - autoscaling:Describe*
+                Resource: '*'
+              # The GPU AMI ID, from the AWS public parameter (GpuAmiId default).
+              - Sid: PublicAmiParameter
+                Effect: Allow
+                Action: ssm:GetParameters
+                Resource: !Sub 'arn:${AWS::Partition}:ssm:*::parameter/aws/service/deeplearning/*'
+              - Sid: Network
+                Effect: Allow
+                Action:
+                  - ec2:CreateVpc
+                  - ec2:DeleteVpc
+                  - ec2:ModifyVpcAttribute
+                  - ec2:CreateSubnet
+                  - ec2:DeleteSubnet
+                  - ec2:CreateInternetGateway
+                  - ec2:DeleteInternetGateway
+                  - ec2:AttachInternetGateway
+                  - ec2:DetachInternetGateway
+                  - ec2:CreateRouteTable
+                  - ec2:DeleteRouteTable
+                  - ec2:CreateRoute
+                  - ec2:DeleteRoute
+                  - ec2:AssociateRouteTable
+                  - ec2:DisassociateRouteTable
+                  - ec2:AllocateAddress
+                  - ec2:ReleaseAddress
+                  - ec2:DisassociateAddress
+                  - ec2:CreateNatGateway
+                  - ec2:DeleteNatGateway
+                  - ec2:CreateSecurityGroup
+                  - ec2:DeleteSecurityGroup
+                  - ec2:AuthorizeSecurityGroupEgress
+                  - ec2:RevokeSecurityGroupEgress
+                  - ec2:CreateLaunchTemplate
+                  - ec2:CreateLaunchTemplateVersion
+                  - ec2:DeleteLaunchTemplate
+                  - ec2:CreateTags
+                  - ec2:DeleteTags
+                Resource:
+                  - !Sub 'arn:${AWS::Partition}:ec2:*:${AWS::AccountId}:vpc/*'
+                  - !Sub 'arn:${AWS::Partition}:ec2:*:${AWS::AccountId}:subnet/*'
+                  - !Sub 'arn:${AWS::Partition}:ec2:*:${AWS::AccountId}:internet-gateway/*'
+                  - !Sub 'arn:${AWS::Partition}:ec2:*:${AWS::AccountId}:route-table/*'
+                  - !Sub 'arn:${AWS::Partition}:ec2:*:${AWS::AccountId}:elastic-ip/*'
+                  - !Sub 'arn:${AWS::Partition}:ec2:*:${AWS::AccountId}:natgateway/*'
+                  - !Sub 'arn:${AWS::Partition}:ec2:*:${AWS::AccountId}:security-group/*'
+                  - !Sub 'arn:${AWS::Partition}:ec2:*:${AWS::AccountId}:security-group-rule/*'
+                  - !Sub 'arn:${AWS::Partition}:ec2:*:${AWS::AccountId}:launch-template/*'
+              # Auto Scaling checks that the caller may launch the launch template's instances.
+              - Sid: LaunchInstances
+                Effect: Allow
+                Action:
+                  - ec2:RunInstances
+                  # The launch template and the group tag the instance and its volume at launch.
+                  - ec2:CreateTags
+                Resource:
+                  - !Sub 'arn:${AWS::Partition}:ec2:*:${AWS::AccountId}:instance/*'
+                  - !Sub 'arn:${AWS::Partition}:ec2:*:${AWS::AccountId}:network-interface/*'
+                  - !Sub 'arn:${AWS::Partition}:ec2:*:${AWS::AccountId}:volume/*'
+                  - !Sub 'arn:${AWS::Partition}:ec2:*:${AWS::AccountId}:subnet/*'
+                  - !Sub 'arn:${AWS::Partition}:ec2:*:${AWS::AccountId}:security-group/*'
+                  - !Sub 'arn:${AWS::Partition}:ec2:*:${AWS::AccountId}:launch-template/*'
+                  - !Sub 'arn:${AWS::Partition}:ec2:*::image/*'
+              - Sid: InstanceGroup
+                Effect: Allow
+                Action:
+                  - autoscaling:CreateAutoScalingGroup
+                  - autoscaling:UpdateAutoScalingGroup
+                  - autoscaling:DeleteAutoScalingGroup
+                  - autoscaling:CreateOrUpdateTags
+                  - autoscaling:DeleteTags
+                Resource: !Sub 'arn:${AWS::Partition}:autoscaling:*:${AWS::AccountId}:autoScalingGroup:*:autoScalingGroupName/pai-isaac-sim-*'
+              - Sid: AutoScalingServiceLinkedRole
+                Effect: Allow
+                Action: iam:CreateServiceLinkedRole
+                Resource: !Sub 'arn:${AWS::Partition}:iam::${AWS::AccountId}:role/aws-service-role/autoscaling.amazonaws.com/AWSServiceRoleForAutoScaling'
+                Condition:
+                  StringEquals:
+                    iam:AWSServiceName: autoscaling.amazonaws.com
+              # The instance role: names start with the simulator stack name.
+              - Sid: InstanceRole
+                Effect: Allow
+                Action:
+                  - iam:DeleteRole
+                  - iam:GetRole
+                  - iam:TagRole
+                  - iam:UntagRole
+                  - iam:PutRolePolicy
+                  - iam:DeleteRolePolicy
+                  - iam:GetRolePolicy
+                  - iam:DetachRolePolicy
+                  - iam:CreateInstanceProfile
+                  - iam:DeleteInstanceProfile
+                  - iam:GetInstanceProfile
+                  - iam:AddRoleToInstanceProfile
+                  - iam:RemoveRoleFromInstanceProfile
+                Resource:
+                  - !Sub 'arn:${AWS::Partition}:iam::${AWS::AccountId}:role/pai-isaac-sim-*'
+                  - !Sub 'arn:${AWS::Partition}:iam::${AWS::AccountId}:instance-profile/pai-isaac-sim-*'
+              # A role can only be created with the permissions boundary SimulatorInstanceBoundary. The
+              # role has no iam:PutRolePermissionsBoundary or iam:DeleteRolePermissionsBoundary, so a
+              # template cannot remove the boundary afterwards.
+              - Sid: CreateInstanceRoleWithBoundary
+                Effect: Allow
+                Action: iam:CreateRole
+                Resource: !Sub 'arn:${AWS::Partition}:iam::${AWS::AccountId}:role/pai-isaac-sim-*'
+                Condition:
+                  StringEquals:
+                    iam:PermissionsBoundary: !Ref SimulatorInstanceBoundary
+              - Sid: InstanceRoleSessionManagerOnly
+                Effect: Allow
+                Action: iam:AttachRolePolicy
+                Resource: !Sub 'arn:${AWS::Partition}:iam::${AWS::AccountId}:role/pai-isaac-sim-*'
+                Condition:
+                  ArnEquals:
+                    iam:PolicyARN: !Sub 'arn:${AWS::Partition}:iam::aws:policy/AmazonSSMManagedInstanceCore'
+              - Sid: PassInstanceRoleToEc2
+                Effect: Allow
+                Action: iam:PassRole
+                Resource: !Sub 'arn:${AWS::Partition}:iam::${AWS::AccountId}:role/pai-isaac-sim-*'
+                Condition:
+                  StringEquals:
+                    iam:PassedToService: ec2.amazonaws.com
+              - Sid: DesktopPassword
+                Effect: Allow
+                Action:
+                  - secretsmanager:CreateSecret
+                  - secretsmanager:DeleteSecret
+                  - secretsmanager:DescribeSecret
+                  - secretsmanager:TagResource
+                Resource: !Sub 'arn:${AWS::Partition}:secretsmanager:*:${AWS::AccountId}:secret:pai-edge-workshop-sim-login-*'
+              - Sid: GenerateDesktopPassword
+                Effect: Allow
+                Action: secretsmanager:GetRandomPassword
+                Resource: '*'
+      Tags:
+        - Key: Project
+          Value: PhysicalAIWorkshop
+
+# Outputs
+Outputs:
+  IoTDataEndpoint:
+    Description: IoT Core Data ATS endpoint for MQTT connections
+    Value: !GetAtt IoTEndpointCustomResource.Endpoint
+
+  S3BucketName:
+    Description: S3 bucket for MCAP episode data
+    Value: !Ref McapDataBucket
+
+  TokenExchangeRoleArn:
+    Description: ARN of the Greengrass V2 Token Exchange Role
+    Value: !GetAtt GreengrassTokenExchangeRole.Arn
+
+  RoleAliasName:
+    Description: IoT Role Alias name for Greengrass V2
+    Value: !Sub 'PhysicalAITokenExchangeRoleAlias-${ParticipantId}'
+
+  SageMakerRoleArn:
+    Description: ARN of the SageMaker Execution Role
+    Value: !GetAtt SageMakerExecutionRole.Arn
+
+  IoTThingName:
+    Description: Name of the created IoT Thing
+    Value: !Sub '${ProjectPrefix}-edge-${ParticipantId}'
+
+  IoTPolicyName:
+    Description: Name of the IoT Policy
+    Value: !Sub 'PhysicalAIWorkshopPolicy-${ParticipantId}'
+
+  IoTThingGroupName:
+    Description: Thing group the edge device joins and that components deploy to
+    Value: !Sub 'PhysicalAIWorkshopDevices-${ParticipantId}'
+
+  WorkshopVersion:
+    Description: Version of the workshop Greengrass components and processing image
+    Value: !Ref WorkshopVersion
+
+  ProcessingImageUri:
+    Description: Processing image built by the stack (CodeBuild) for the conversion pipeline
+    Value: !GetAtt WorkshopAssets.ImageUri
+
+  SimulatorTemplateUrl:
+    Description: Amazon S3 URL of the simulator stack template (B.2, digital twin path)
+    Value: !Sub 'https://${McapDataBucket.RegionalDomainName}/assets/isaac-sim-stack.yaml'
+  SimulatorDeployRoleName:
+    Description: IAM role to choose when you create the simulator stack (B.2, digital twin path)
+    Value: !Ref SimulatorDeployRole
+  SimulatorDeployRoleArn:
+    Description: ARN of SimulatorDeployRoleName, for the CLI (--role-arn)
+    Value: !GetAtt SimulatorDeployRole.Arn
+
+  SimulatorTemplateSha256:
+    Description: SHA-256 of the simulator stack template in assets/ (check it before you deploy it)
+    Value: !GetAtt WorkshopAssets.SimulatorTemplateSha256
+  SimulatorBundleSha256:
+    Description: SHA-256 of the simulator helper files. The simulator instance checks them against this value at first boot.
+    Value: !GetAtt WorkshopAssets.SimulatorBundleSha256
+  PipelineName:
+    Description: SageMaker pipeline that converts MCAP to LeRobot v3 (Part C.1)
+    Value: !Sub '${ProjectPrefix}-mcap-to-lerobot-${ParticipantId}'
+
+  StudioDomainId:
+    Condition: CreateStudio
+    Description: SageMaker Studio domain (Part C.1 console path)
+    Value: !Ref StudioDomain
+
+  StudioUserProfileName:
+    Condition: CreateStudio
+    Description: Studio user profile to open (SageMaker console → Studio)
+    Value: !Ref ParticipantId
+
+  HfTokenSecretName:
+    Description: Secrets Manager secret for the HuggingFace token (fill in at C.2)
+    Value: !Sub '${ProjectPrefix}-${ParticipantId}-hf-token'
+
+  HfTokenSecretArn:
+    Description: ARN of the HuggingFace token secret
+    Value: !Ref HuggingFaceTokenSecret
+
+  CertificateArn:
+    Description: ARN of the IoT Certificate (retrieve keys from Secrets Manager)
+    Value: !GetAtt IoTCertificateCustomResource.CertificateArn
+
+  CertificateSecretName:
+    Description: Secrets Manager secret containing certificate PEM and private key
+    Value: !Sub '${ProjectPrefix}-${ParticipantId}-iot-credentials'
+
+

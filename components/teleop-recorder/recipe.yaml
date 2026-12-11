@@ -1,0 +1,117 @@
+---
+# teleop-recorder GGv2 component recipe (Part B.3).
+#
+# Records LeRobot SO-101 teleoperation episodes as MCAP files, using the topic
+# schema read by the MCAP-to-LeRobot SageMaker converter. Episodes are written
+# to OutputDir, where episode-uploader picks them up.
+#
+# Placeholders substituted by the stack's WorkshopAssets custom resource (template.yaml):
+#   {S3BucketName}      workshop data bucket (stack output S3BucketName)
+#   {ComponentVersion}  e.g. 1.0.0
+#
+# Runtime requirements on the device:
+#   - NATIVE Greengrass install (B.1 Option A). Docker Desktop on macOS does
+#     not pass USB serial devices or cameras into containers.
+#   - Python >= 3.12 (lerobot 0.6.1). The nucleus runs components with a
+#     minimal PATH, so the Install step searches common locations; set
+#     PythonExecutable to an absolute path if yours lives elsewhere.
+#   - Arms calibrated with lerobot-calibrate (B.2), using RobotId / TeleopId.
+#
+# Runs as a long-lived service: teleop stays live and episodes are recorded on
+# demand from a terminal with record.py (copied to <OutputDir>/record.py):
+#     python3 /tmp/teleop-episodes/record.py
+# Until the arm ports are set, it waits: write them to <OutputDir>/recorder.json (B.3).
+RecipeFormatVersion: "2020-01-25"
+ComponentName: com.workshop.TeleopRecorder
+ComponentVersion: "{ComponentVersion}"
+ComponentDescription: "Records LeRobot SO-101 teleoperation episodes to MCAP for the MCAP-to-LeRobot converter."
+ComponentPublisher: PhysicalAIWorkshop
+ComponentConfiguration:
+  DefaultConfiguration:
+    PythonExecutable: ""     # optional absolute path to a Python >= 3.12
+    OutputDir: "/tmp/teleop-episodes"
+    RobotPort: ""            # usually set in <OutputDir>/recorder.json instead (B.3)
+    RobotId: "my_follower_arm"
+    TeleopPort: ""           # usually set in <OutputDir>/recorder.json instead (B.3)
+    TeleopId: "my_leader_arm"
+    CalibrationDir: ""       # optional; default ~/.cache/huggingface/lerobot/calibration
+    CameraIndex: "0"
+    Fps: "30"                # target rate; the dataset uses the measured rate
+    DefaultTask: "pick and place"
+    MaxEpisodeSeconds: "300" # safety auto-stop for a forgotten recording
+Manifests:
+  - Platform:
+      os: darwin
+    Lifecycle:
+      Install:
+        # lerobot pulls in torch + opencv; allow time on first deploy.
+        Timeout: 1800
+        Script: |
+          PY=""
+          for c in "{configuration:/PythonExecutable}" /opt/homebrew/bin/python3.13 /opt/homebrew/bin/python3.12 /usr/local/bin/python3.13 /usr/local/bin/python3.12 python3.13 python3.12 python3; do
+            [ -n "$c" ] || continue
+            if command -v "$c" >/dev/null 2>&1 && "$c" -c 'import sys; sys.exit(0 if sys.version_info >= (3, 12) else 1)' 2>/dev/null; then PY="$c"; break; fi
+          done
+          if [ -z "$PY" ]; then echo "teleop-recorder: no Python >= 3.12 found. Install one (brew install python@3.12) or set PythonExecutable." >&2; exit 1; fi
+          echo "teleop-recorder: using $PY ($("$PY" --version))"
+          "$PY" -m venv {work:path}/venv
+          {work:path}/venv/bin/pip install --upgrade pip
+          {work:path}/venv/bin/pip install "lerobot[feetech]==0.6.1" "mcap==1.1.1"
+      Run:
+        Setenv:
+          OUTPUT_DIR: "{configuration:/OutputDir}"
+          ROBOT_PORT: "{configuration:/RobotPort}"
+          ROBOT_ID: "{configuration:/RobotId}"
+          TELEOP_PORT: "{configuration:/TeleopPort}"
+          TELEOP_ID: "{configuration:/TeleopId}"
+          CALIBRATION_DIR: "{configuration:/CalibrationDir}"
+          CAMERA_INDEX: "{configuration:/CameraIndex}"
+          FPS: "{configuration:/Fps}"
+          DEFAULT_TASK: "{configuration:/DefaultTask}"
+          MAX_EPISODE_SECONDS: "{configuration:/MaxEpisodeSeconds}"
+        # Copy the terminal client next to the episodes so participants can run
+        # `python3 <OutputDir>/record.py`, then start the service.
+        Script: |
+          mkdir -p "{configuration:/OutputDir}"
+          cp "{artifacts:path}/record.py" "{configuration:/OutputDir}/record.py"
+          exec "{work:path}/venv/bin/python" -u "{artifacts:path}/teleop_recorder.py"
+    Artifacts:
+      - URI: "s3://{S3BucketName}/components/teleop-recorder/artifacts/com.workshop.TeleopRecorder/{ComponentVersion}/teleop_recorder.py"
+      - URI: "s3://{S3BucketName}/components/teleop-recorder/artifacts/com.workshop.TeleopRecorder/{ComponentVersion}/record.py"
+  - Platform:
+      os: linux
+    Lifecycle:
+      Install:
+        Timeout: 1800
+        Script: |
+          PY=""
+          for c in "{configuration:/PythonExecutable}" python3.13 python3.12 python3; do
+            [ -n "$c" ] || continue
+            if command -v "$c" >/dev/null 2>&1 && "$c" -c 'import sys; sys.exit(0 if sys.version_info >= (3, 12) else 1)' 2>/dev/null; then PY="$c"; break; fi
+          done
+          if [ -z "$PY" ]; then echo "teleop-recorder: no Python >= 3.12 found. Install one or set PythonExecutable." >&2; exit 1; fi
+          echo "teleop-recorder: using $PY ($("$PY" --version))"
+          "$PY" -m venv {work:path}/venv
+          {work:path}/venv/bin/pip install --upgrade pip
+          {work:path}/venv/bin/pip install "lerobot[feetech]==0.6.1" "mcap==1.1.1"
+      Run:
+        Setenv:
+          OUTPUT_DIR: "{configuration:/OutputDir}"
+          ROBOT_PORT: "{configuration:/RobotPort}"
+          ROBOT_ID: "{configuration:/RobotId}"
+          TELEOP_PORT: "{configuration:/TeleopPort}"
+          TELEOP_ID: "{configuration:/TeleopId}"
+          CALIBRATION_DIR: "{configuration:/CalibrationDir}"
+          CAMERA_INDEX: "{configuration:/CameraIndex}"
+          FPS: "{configuration:/Fps}"
+          DEFAULT_TASK: "{configuration:/DefaultTask}"
+          MAX_EPISODE_SECONDS: "{configuration:/MaxEpisodeSeconds}"
+        # Copy the terminal client next to the episodes so participants can run
+        # `python3 <OutputDir>/record.py`, then start the service.
+        Script: |
+          mkdir -p "{configuration:/OutputDir}"
+          cp "{artifacts:path}/record.py" "{configuration:/OutputDir}/record.py"
+          exec "{work:path}/venv/bin/python" -u "{artifacts:path}/teleop_recorder.py"
+    Artifacts:
+      - URI: "s3://{S3BucketName}/components/teleop-recorder/artifacts/com.workshop.TeleopRecorder/{ComponentVersion}/teleop_recorder.py"
+      - URI: "s3://{S3BucketName}/components/teleop-recorder/artifacts/com.workshop.TeleopRecorder/{ComponentVersion}/record.py"

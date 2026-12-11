@@ -1,0 +1,112 @@
+---
+# episode-uploader GGv2 component recipe (Part B.3).
+#
+# Watches the teleop-recorder output directory, uploads finished .mcap episodes
+# to s3://<bucket>/raw-episodes/, and publishes episode metadata to
+# physical-ai/episodes/<thing-name>/<id> (routed to s3://<bucket>/metadata/ by
+# the participant's IoT rule). The cloud IoT policy restricts the thing name.
+#
+# AWS credentials come from the Token Exchange Service (declared below as a
+# dependency) — no keys on the device. The Greengrass token exchange role
+# grants s3:PutObject on the bucket.
+#
+# Placeholders substituted by the stack's WorkshopAssets custom resource (template.yaml):
+#   {S3BucketName}      workshop data bucket (stack output S3BucketName)
+#   {ComponentVersion}  e.g. 1.0.0
+#   {Region}            deployment Region
+# BucketName and Region are also merged in by the CloudFormation deployment.
+RecipeFormatVersion: "2020-01-25"
+ComponentName: com.workshop.EpisodeUploader
+ComponentVersion: "{ComponentVersion}"
+ComponentDescription: "Uploads recorded MCAP episodes to Amazon S3 and publishes episode metadata to AWS IoT Core."
+ComponentPublisher: PhysicalAIWorkshop
+ComponentDependencies:
+  aws.greengrass.TokenExchangeService:
+    VersionRequirement: ">=2.0.0 <3.0.0"
+    DependencyType: HARD
+ComponentConfiguration:
+  DefaultConfiguration:
+    PythonExecutable: ""     # optional absolute path to a Python >= 3.9
+    WatchDir: "/tmp/teleop-episodes"
+    BucketName: "{S3BucketName}"
+    S3Prefix: "raw-episodes/"
+    Region: "{Region}"
+    PollSeconds: "5"
+    StableSeconds: "3"
+    RunOnce: "false"
+    # Authorize publishing episode metadata through the IoT Core MQTT proxy.
+    accessControl:
+      aws.greengrass.ipc.mqttproxy:
+        com.workshop.EpisodeUploader:mqttproxy:1:
+          policyDescription: Allow publishing episode metadata to IoT Core
+          operations:
+            - aws.greengrass#PublishToIoTCore
+          resources:
+            - "physical-ai/episodes/*"
+Manifests:
+  - Platform:
+      os: darwin
+    Lifecycle:
+      Install:
+        Timeout: 600
+        Script: |
+          PY=""
+          for c in "{configuration:/PythonExecutable}" /opt/homebrew/bin/python3 /usr/local/bin/python3 python3 /usr/bin/python3; do
+            [ -n "$c" ] || continue
+            if command -v "$c" >/dev/null 2>&1 && "$c" -c 'import sys; sys.exit(0 if sys.version_info >= (3, 9) else 1)' 2>/dev/null; then PY="$c"; break; fi
+          done
+          if [ -z "$PY" ]; then echo "episode-uploader: no Python >= 3.9 found. Set PythonExecutable." >&2; exit 1; fi
+          echo "episode-uploader: using $PY ($("$PY" --version))"
+          "$PY" -m venv {work:path}/venv
+          {work:path}/venv/bin/pip install --upgrade pip
+          {work:path}/venv/bin/pip install "boto3==1.43.125" "awsiotsdk==1.31.0"
+      Run:
+        Setenv:
+          WATCH_DIR: "{configuration:/WatchDir}"
+          BUCKET_NAME: "{configuration:/BucketName}"
+          S3_PREFIX: "{configuration:/S3Prefix}"
+          AWS_REGION: "{configuration:/Region}"
+          POLL_SECONDS: "{configuration:/PollSeconds}"
+          STABLE_SECONDS: "{configuration:/StableSeconds}"
+          RUN_ONCE: "{configuration:/RunOnce}"
+          # Ignore any ~/.aws files on the device: boto3 checks them BEFORE the
+          # Greengrass Token Exchange Service, so stale or personal credentials
+          # there would be used instead of the device role.
+          AWS_SHARED_CREDENTIALS_FILE: "/dev/null"
+          AWS_CONFIG_FILE: "/dev/null"
+        Script: "{work:path}/venv/bin/python -u {artifacts:path}/episode_uploader.py"
+    Artifacts:
+      - URI: "s3://{S3BucketName}/components/episode-uploader/artifacts/com.workshop.EpisodeUploader/{ComponentVersion}/episode_uploader.py"
+  - Platform:
+      os: linux
+    Lifecycle:
+      Install:
+        Timeout: 600
+        Script: |
+          PY=""
+          for c in "{configuration:/PythonExecutable}" python3 /usr/bin/python3; do
+            [ -n "$c" ] || continue
+            if command -v "$c" >/dev/null 2>&1 && "$c" -c 'import sys; sys.exit(0 if sys.version_info >= (3, 9) else 1)' 2>/dev/null; then PY="$c"; break; fi
+          done
+          if [ -z "$PY" ]; then echo "episode-uploader: no Python >= 3.9 found. Set PythonExecutable." >&2; exit 1; fi
+          echo "episode-uploader: using $PY ($("$PY" --version))"
+          "$PY" -m venv {work:path}/venv
+          {work:path}/venv/bin/pip install --upgrade pip
+          {work:path}/venv/bin/pip install "boto3==1.43.125" "awsiotsdk==1.31.0"
+      Run:
+        Setenv:
+          WATCH_DIR: "{configuration:/WatchDir}"
+          BUCKET_NAME: "{configuration:/BucketName}"
+          S3_PREFIX: "{configuration:/S3Prefix}"
+          AWS_REGION: "{configuration:/Region}"
+          POLL_SECONDS: "{configuration:/PollSeconds}"
+          STABLE_SECONDS: "{configuration:/StableSeconds}"
+          RUN_ONCE: "{configuration:/RunOnce}"
+          # Ignore any ~/.aws files on the device: boto3 checks them BEFORE the
+          # Greengrass Token Exchange Service, so stale or personal credentials
+          # there would be used instead of the device role.
+          AWS_SHARED_CREDENTIALS_FILE: "/dev/null"
+          AWS_CONFIG_FILE: "/dev/null"
+        Script: "{work:path}/venv/bin/python -u {artifacts:path}/episode_uploader.py"
+    Artifacts:
+      - URI: "s3://{S3BucketName}/components/episode-uploader/artifacts/com.workshop.EpisodeUploader/{ComponentVersion}/episode_uploader.py"

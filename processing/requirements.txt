@@ -1,0 +1,12 @@
+# Exact versions, so every image build installs the same code. Update them together
+# and rebuild with scripts/build-assets.sh.
+# MCAP reading (no ROS2 needed, plain mcap Python lib)
+mcap==1.1.1
+# Data processing
+numpy==2.4.6
+pandas==3.1.1
+pyarrow==26.0.1
+# HuggingFace Hub push
+huggingface-hub==2.5.0
+# AWS SDK for Secrets Manager access
+boto3==1.44.15

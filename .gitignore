@@ -1,0 +1,18 @@
+# macOS
+.DS_Store
+# Python
+.venv/
+venv/
+__pycache__/
+*.pyc
+.pytest_cache/
+# LeRobot helper output (camera test pictures etc.): never commit
+outputs/
+# Built bundles (scripts/build-assets.sh, simulation/isaac-sim/scripts/build-assets.sh).
+# workshop-assets.zip is kept: it is the file the stack's Mappings.Assets.Bundle.Sha256 pins.
+dist/*
+!dist/workshop-assets.zip
+# Local credentials and device certificates: never commit
+*.pem
+*.key
+.env

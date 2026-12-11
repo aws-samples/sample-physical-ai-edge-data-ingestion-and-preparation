@@ -1,0 +1,499 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: >-
+  Physical AI Workshop - B.2 Simulated Digital Twin. One GPU EC2 instance that runs
+  NVIDIA Isaac Sim 6.2.0 with the SO-101 robot. The instance has no public IP and no open
+  ports: you see it through an Amazon DCV remote desktop, over a Session Manager tunnel.
+  Recorded episodes are uploaded to the raw-episodes/ prefix of the workshop bucket.
+  COST: the GPU instance is billed while it is running. It stops itself after
+  IdleStopMinutes without a viewer connection. Delete this stack when you are done.
+
+Metadata:
+  AWS::CloudFormation::Interface:
+    ParameterGroups:
+      - Label: { default: Required }
+        Parameters: [WorkshopStackName, ParticipantId, EpisodeBucketName, WorkshopRegion]
+      - Label: { default: Helper files }
+        Parameters: [HelperBundleUrl, HelperBundleSha256]
+      - Label: { default: Instance (defaults are fine) }
+        Parameters: [IdleStopMinutes, RootVolumeSizeGiB, GpuAmiId]
+    ParameterLabels:
+      WorkshopStackName: { default: Part A stack name }
+      ParticipantId: { default: ParticipantId of the Part A stack }
+      EpisodeBucketName: { default: Workshop bucket (S3BucketName output of the Part A stack) }
+      WorkshopRegion: { default: 'Region of the Part A stack (leave empty: same Region)' }
+      HelperBundleUrl: { default: 'Helper files link (optional: leave empty)' }
+      HelperBundleSha256: { default: 'SHA-256 of the helper files (only with a link)' }
+
+Parameters:
+  WorkshopStackName:
+    Type: String
+    Default: pai-edge-workshop
+    AllowedPattern: '^[A-Za-z][A-Za-z0-9-]{0,127}$'
+    Description: >-
+      Name of the Part A workshop stack (A.2). The simulator reads its IoTThingName output
+      to announce episodes, and the optional Greengrass setup uses its device outputs.
+  ParticipantId:
+    Type: String
+    Default: participant01
+    AllowedPattern: '^[a-z0-9]{1,20}$'
+    ConstraintDescription: Lowercase letters and digits only, up to 20 characters.
+    Description: >-
+      The ParticipantId you used for the Part A stack (default participant01). The instance role can only
+      use this participant's IoT thing and device certificate.
+  EpisodeBucketName:
+    Type: String
+    AllowedPattern: '^[a-z0-9][a-z0-9.\-]{1,61}[a-z0-9]$'
+    Description: The S3BucketName output of the pai-edge-workshop stack. Episodes are uploaded to its raw-episodes/ prefix.
+  WorkshopRegion:
+    Type: String
+    Default: ''
+    AllowedPattern: '^$|^[a-z]{2}(-[a-z]+)+-\d$'
+    ConstraintDescription: Leave empty, or a Region code such as us-east-1.
+    Description: >-
+      Region of the Part A workshop stack (bucket and IoT Core). Leave empty when you create this stack
+      in the same Region as Part A. Set it only if you create this stack in another Region.
+  HelperBundleUrl:
+    Type: String
+    Default: ''
+    # No quotes, backslashes, backticks or $ : the value is placed inside a shell script.
+    AllowedPattern: '^$|^(https://|s3://)[^\s\x27"`\\$]+isaac-sim-assets\.zip$'
+    ConstraintDescription: Leave empty, or use an https:// or s3:// link ending in isaac-sim-assets.zip, without quotes or special characters.
+    Description: >-
+      Optional. Leave empty: the instance then reads the helper files that the Part A stack stored
+      in the workshop bucket (assets/isaac-sim-assets.zip, taken from the SHA-256-verified
+      workshop-assets.zip). Authors can use a link to their own isaac-sim-assets.zip instead
+      (built with simulation/isaac-sim/scripts/build-assets.sh), together with HelperBundleSha256.
+  HelperBundleSha256:
+    Type: String
+    Default: ''
+    AllowedPattern: '^$|^[0-9a-f]{64}$'
+    ConstraintDescription: Leave empty, or 64 lowercase hexadecimal characters.
+    Description: >-
+      Only with HelperBundleUrl: SHA-256 of that isaac-sim-assets.zip, printed by build-assets.sh. The
+      instance runs the files in this bundle as root, so it refuses a linked file without a matching checksum.
+  IdleStopMinutes:
+    Type: Number
+    Default: 60
+    MinValue: 0
+    MaxValue: 1440
+    Description: Stop the instance after this many minutes with no remote desktop or Session Manager connection. 0 turns this off.
+  RootVolumeSizeGiB:
+    Type: Number
+    Default: 200
+    MinValue: 150
+    MaxValue: 1000
+    Description: Root disk size. The Isaac Sim image and its caches need about 100 GiB.
+  GpuAmiId:
+    Type: AWS::SSM::Parameter::Value<AWS::EC2::Image::Id>
+    Default: /aws/service/deeplearning/ami/x86_64/base-oss-nvidia-driver-gpu-ubuntu-24.04/latest/ami-id
+    Description: AWS Deep Learning Base GPU AMI (Ubuntu 24.04) with the NVIDIA driver and Docker preinstalled.
+
+Conditions:
+  HasHelperUrl: !Not [!Equals [!Ref HelperBundleUrl, '']]
+  # Empty WorkshopRegion: the Part A stack is in this stack's Region.
+  HasWorkshopRegion: !Not [!Equals [!Ref WorkshopRegion, '']]
+  BundleInS3: !And
+    - !Condition HasHelperUrl
+    - !Equals [!Select [0, !Split ['s3://', !Ref HelperBundleUrl]], '']
+
+Resources:
+  # ---------------------------------------------------------------- network
+  # The instance runs in private subnets (three zones, so the Auto Scaling group can fall
+  # back to another zone when one has no GPU capacity). It reaches the internet only
+  # outbound, through a NAT gateway: no public IP and no open ports. This also works in
+  # accounts with VPC Block Public Access (ingress-only), which blocks internet gateway
+  # traffic but allows NAT gateways. You reach the instance through Session Manager.
+  Vpc:
+    Type: AWS::EC2::VPC
+    Properties:
+      CidrBlock: 10.42.0.0/16
+      EnableDnsHostnames: true
+      EnableDnsSupport: true
+      Tags: [{ Key: Name, Value: !Sub '${AWS::StackName}-vpc' }]
+
+  InternetGateway:
+    Type: AWS::EC2::InternetGateway
+    Properties:
+      Tags: [{ Key: Name, Value: !Sub '${AWS::StackName}-igw' }]
+
+  GatewayAttachment:
+    Type: AWS::EC2::VPCGatewayAttachment
+    Properties:
+      VpcId: !Ref Vpc
+      InternetGatewayId: !Ref InternetGateway
+
+  # Holds only the NAT gateway.
+  PublicRouteTable:
+    Type: AWS::EC2::RouteTable
+    Properties:
+      VpcId: !Ref Vpc
+      Tags: [{ Key: Name, Value: !Sub '${AWS::StackName}-public' }]
+
+  DefaultRoute:
+    Type: AWS::EC2::Route
+    DependsOn: GatewayAttachment
+    Properties:
+      RouteTableId: !Ref PublicRouteTable
+      DestinationCidrBlock: 0.0.0.0/0
+      GatewayId: !Ref InternetGateway
+
+  NatSubnet:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref Vpc
+      CidrBlock: 10.42.0.0/24
+      AvailabilityZone: !Select [0, !GetAZs '']
+      Tags: [{ Key: Name, Value: !Sub '${AWS::StackName}-nat' }]
+  NatSubnetRoutes:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties: { SubnetId: !Ref NatSubnet, RouteTableId: !Ref PublicRouteTable }
+
+  NatAddress:
+    Type: AWS::EC2::EIP
+    DependsOn: GatewayAttachment
+    Properties:
+      Domain: vpc
+      Tags: [{ Key: Name, Value: !Sub '${AWS::StackName}-nat' }]
+  NatGateway:
+    Type: AWS::EC2::NatGateway
+    DependsOn: DefaultRoute
+    Properties:
+      AllocationId: !GetAtt NatAddress.AllocationId
+      SubnetId: !Ref NatSubnet
+      Tags: [{ Key: Name, Value: !Sub '${AWS::StackName}-nat' }]
+  PrivateRouteTable:
+    Type: AWS::EC2::RouteTable
+    Properties:
+      VpcId: !Ref Vpc
+      Tags: [{ Key: Name, Value: !Sub '${AWS::StackName}-private' }]
+  PrivateDefaultRoute:
+    Type: AWS::EC2::Route
+    Properties:
+      RouteTableId: !Ref PrivateRouteTable
+      DestinationCidrBlock: 0.0.0.0/0
+      NatGatewayId: !Ref NatGateway
+  PrivateSubnetA:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref Vpc
+      CidrBlock: 10.42.10.0/24
+      AvailabilityZone: !Select [0, !GetAZs '']
+      Tags: [{ Key: Name, Value: !Sub '${AWS::StackName}-private-a' }]
+  PrivateSubnetARoutes:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties: { SubnetId: !Ref PrivateSubnetA, RouteTableId: !Ref PrivateRouteTable }
+  PrivateSubnetB:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref Vpc
+      CidrBlock: 10.42.11.0/24
+      AvailabilityZone: !Select [1, !GetAZs '']
+      Tags: [{ Key: Name, Value: !Sub '${AWS::StackName}-private-b' }]
+  PrivateSubnetBRoutes:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties: { SubnetId: !Ref PrivateSubnetB, RouteTableId: !Ref PrivateRouteTable }
+  PrivateSubnetC:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref Vpc
+      CidrBlock: 10.42.12.0/24
+      AvailabilityZone: !Select [2, !GetAZs '']
+      Tags: [{ Key: Name, Value: !Sub '${AWS::StackName}-private-c' }]
+  PrivateSubnetCRoutes:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties: { SubnetId: !Ref PrivateSubnetC, RouteTableId: !Ref PrivateRouteTable }
+
+  # No inbound rules: Session Manager (shell and the remote desktop tunnel) works over
+  # the instance's outbound connection to AWS.
+  SimSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: Isaac Sim instance. No inbound access; use Session Manager.
+      VpcId: !Ref Vpc
+      SecurityGroupEgress:
+        - { IpProtocol: '-1', CidrIp: 0.0.0.0/0, Description: 'Container images, robot model, packages and AWS APIs (through the NAT gateway)' }
+      Tags: [{ Key: Name, Value: !Sub '${AWS::StackName}-sim' }]
+
+  # Password of the remote desktop user (ubuntu). You read it in Secrets Manager.
+  DesktopLoginSecret:
+    Type: AWS::SecretsManager::Secret
+    Properties:
+      Name: !Sub 'pai-edge-workshop-sim-login-${AWS::StackName}'
+      Description: Password of the user "ubuntu" for the simulator's remote desktop (Amazon DCV).
+      GenerateSecretString:
+        PasswordLength: 20
+        ExcludePunctuation: true
+
+  # ---------------------------------------------------------------- identity
+  SimInstanceRole:
+    Type: AWS::IAM::Role
+    Properties:
+      # Created by the Part A stack. The service role that creates this stack can only create roles with it.
+      PermissionsBoundary: !Sub 'arn:${AWS::Partition}:iam::${AWS::AccountId}:policy/pai-edge-workshop-simulator-boundary-${ParticipantId}'
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal: { Service: ec2.amazonaws.com }
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - !Sub 'arn:${AWS::Partition}:iam::aws:policy/AmazonSSMManagedInstanceCore'
+      Policies:
+        - PolicyName: isaac-sim-episodes
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Sid: UploadEpisodes
+                Effect: Allow
+                Action: [s3:PutObject, s3:GetObject]
+                Resource:
+                  - !Sub 'arn:${AWS::Partition}:s3:::${EpisodeBucketName}/raw-episodes/*'
+                  - !Sub 'arn:${AWS::Partition}:s3:::${EpisodeBucketName}/replayed-episodes/*'
+              - Sid: ListEpisodes
+                Effect: Allow
+                Action: s3:ListBucket
+                Resource: !Sub 'arn:${AWS::Partition}:s3:::${EpisodeBucketName}'
+                Condition:
+                  StringLike: { 's3:prefix': ['raw-episodes/*', 'raw-episodes/'] }
+              # The helper files and this template are stored in the workshop bucket by the Part A stack.
+              - Sid: ReadDesktopPassword
+                Effect: Allow
+                Action: secretsmanager:GetSecretValue
+                Resource: !Ref DesktopLoginSecret
+              # Amazon DCV checks its (free) EC2 license in this AWS-owned bucket.
+              - Sid: DcvLicense
+                Effect: Allow
+                Action: s3:GetObject
+                Resource: !Sub 'arn:${AWS::Partition}:s3:::dcv-license.${AWS::Region}/*'
+              - Sid: ReadWorkshopAssets
+                Effect: Allow
+                Action: s3:GetObject
+                Resource: !Sub 'arn:${AWS::Partition}:s3:::${EpisodeBucketName}/assets/*'
+              - !If
+                - BundleInS3
+                - Sid: ReadHelperBundle
+                  Effect: Allow
+                  Action: s3:GetObject
+                  Resource: !Sub
+                    - 'arn:${AWS::Partition}:s3:::${BundlePath}'
+                    # append "s3://" so index 1 exists even for https links (unused then)
+                    - BundlePath: !Select [1, !Split ['s3://', !Join ['', [!Ref HelperBundleUrl, 's3://']]]]
+                - !Ref AWS::NoValue
+              - Sid: PublishEpisodeMetadata
+                Effect: Allow
+                Action: iot:Publish
+                Resource: !Sub ['arn:${AWS::Partition}:iot:${WsRegion}:${AWS::AccountId}:topic/physical-ai/episodes/*', {WsRegion: !If [HasWorkshopRegion, !Ref WorkshopRegion, !Ref 'AWS::Region']}]
+              - Sid: FindIotEndpoint
+                Effect: Allow
+                Action: iot:DescribeEndpoint
+                Resource: '*'
+              - Sid: ReportBootstrapResult
+                Effect: Allow
+                Action: cloudformation:SignalResource
+                Resource: !Ref AWS::StackId
+              # greengrass-setup.sh makes this instance the Part A Greengrass core device
+              # and deploys com.workshop.EpisodeUploader to it. Scoped to
+              # the Part A stack and the workshop's naming (pai-edge-workshop-*).
+              - Sid: ReadWorkshopStackAndDeviceCert
+                Effect: Allow
+                Action: [cloudformation:DescribeStacks, secretsmanager:GetSecretValue]
+                Resource:
+                  - !Sub ['arn:${AWS::Partition}:cloudformation:${WsRegion}:${AWS::AccountId}:stack/${WorkshopStackName}/*', {WsRegion: !If [HasWorkshopRegion, !Ref WorkshopRegion, !Ref 'AWS::Region']}]
+                  - !Sub ['arn:${AWS::Partition}:secretsmanager:${WsRegion}:${AWS::AccountId}:secret:pai-edge-workshop-${ParticipantId}-iot-credentials-*', {WsRegion: !If [HasWorkshopRegion, !Ref WorkshopRegion, !Ref 'AWS::Region']}]
+              - Sid: LeaveThingGroup
+                Effect: Allow
+                Action: iot:RemoveThingFromThingGroup
+                Resource:
+                  - !Sub ['arn:${AWS::Partition}:iot:${WsRegion}:${AWS::AccountId}:thing/pai-edge-workshop-edge-${ParticipantId}', {WsRegion: !If [HasWorkshopRegion, !Ref WorkshopRegion, !Ref 'AWS::Region']}]
+                  - !Sub ['arn:${AWS::Partition}:iot:${WsRegion}:${AWS::AccountId}:thinggroup/PhysicalAIWorkshopDevices-${ParticipantId}', {WsRegion: !If [HasWorkshopRegion, !Ref WorkshopRegion, !Ref 'AWS::Region']}]
+              # greengrass:CreateDeployment has no resource type, so it can't be scoped by ARN:
+              # it's limited to the Part A Region. Greengrass then checks, with this role's
+              # permissions, that it may describe the thing and write its deployment shadow
+              # (thing/<name>/<shadow>), which is limited to the participant's own thing.
+              - Sid: CreateDeployment
+                Effect: Allow
+                Action: greengrass:CreateDeployment
+                Resource: '*'
+                Condition:
+                  StringEquals:
+                    aws:RequestedRegion: !If [HasWorkshopRegion, !Ref WorkshopRegion, !Ref 'AWS::Region']
+              - Sid: DeployUploaderToOwnThing
+                Effect: Allow
+                Action: [greengrass:ListInstalledComponents, greengrass:GetComponentVersionArtifact,
+                         iot:DescribeThing, iot:GetThingShadow, iot:UpdateThingShadow, iot:DeleteThingShadow]
+                Resource:
+                  - !Sub ['arn:${AWS::Partition}:iot:${WsRegion}:${AWS::AccountId}:thing/pai-edge-workshop-edge-${ParticipantId}', {WsRegion: !If [HasWorkshopRegion, !Ref WorkshopRegion, !Ref 'AWS::Region']}]
+                  - !Sub ['arn:${AWS::Partition}:iot:${WsRegion}:${AWS::AccountId}:thing/pai-edge-workshop-edge-${ParticipantId}/*', {WsRegion: !If [HasWorkshopRegion, !Ref WorkshopRegion, !Ref 'AWS::Region']}]
+                  - !Sub ['arn:${AWS::Partition}:greengrass:${WsRegion}:${AWS::AccountId}:coreDevices:pai-edge-workshop-edge-${ParticipantId}', {WsRegion: !If [HasWorkshopRegion, !Ref WorkshopRegion, !Ref 'AWS::Region']}]
+                  - !Sub ['arn:${AWS::Partition}:greengrass:${WsRegion}:${AWS::AccountId}:components:com.workshop.*', {WsRegion: !If [HasWorkshopRegion, !Ref WorkshopRegion, !Ref 'AWS::Region']}]
+                  - !Sub ['arn:${AWS::Partition}:greengrass:${WsRegion}:${AWS::AccountId}:deployments:*', {WsRegion: !If [HasWorkshopRegion, !Ref WorkshopRegion, !Ref 'AWS::Region']}]
+              - Sid: DeploymentJobs
+                Effect: Allow
+                Action: [iot:CreateJob, iot:DescribeJob, iot:UpdateJob, iot:CancelJob]
+                Resource: !Sub ['arn:${AWS::Partition}:iot:${WsRegion}:${AWS::AccountId}:job/*', {WsRegion: !If [HasWorkshopRegion, !Ref WorkshopRegion, !Ref 'AWS::Region']}]
+              # Lets the instance be stopped and started without the group replacing it.
+              - Sid: KeepStoppedInstance
+                Effect: Allow
+                Action: autoscaling:SuspendProcesses
+                Resource: !Sub 'arn:${AWS::Partition}:autoscaling:${AWS::Region}:${AWS::AccountId}:autoScalingGroup:*:autoScalingGroupName/${AWS::StackName}-isaac-sim'
+
+  SimInstanceProfile:
+    Type: AWS::IAM::InstanceProfile
+    Properties:
+      Roles: [!Ref SimInstanceRole]
+
+  # ---------------------------------------------------------------- compute
+  SimLaunchTemplate:
+    Type: AWS::EC2::LaunchTemplate
+    Properties:
+      LaunchTemplateData:
+        ImageId: !Ref GpuAmiId
+        IamInstanceProfile: { Arn: !GetAtt SimInstanceProfile.Arn }
+        InstanceInitiatedShutdownBehavior: stop
+        MetadataOptions:
+          HttpTokens: required
+          HttpEndpoint: enabled
+          HttpPutResponseHopLimit: 2
+        NetworkInterfaces:
+          - DeviceIndex: 0
+            AssociatePublicIpAddress: false
+            Groups: [!Ref SimSecurityGroup]
+            DeleteOnTermination: true
+        BlockDeviceMappings:
+          - DeviceName: /dev/sda1
+            Ebs:
+              VolumeType: gp3
+              VolumeSize: !Ref RootVolumeSizeGiB
+              Encrypted: true
+              DeleteOnTermination: true
+        TagSpecifications:
+          - ResourceType: volume
+            Tags: [{ Key: Name, Value: !Sub '${AWS::StackName}-isaac-sim' }]
+        UserData:
+          Fn::Base64: !Sub
+            - |
+              #!/bin/bash
+              # Download the helper bundle and run bootstrap.sh.
+              # Full log: /var/log/pai-sim-bootstrap.log
+              exec > >(tee -a /var/log/pai-sim-bootstrap.log) 2>&1
+              set -uo pipefail
+              imds() {
+                local t; t=$(curl -sS -X PUT http://169.254.169.254/latest/api/token -H 'X-aws-ec2-metadata-token-ttl-seconds: 300')
+                curl -sS -H "X-aws-ec2-metadata-token: $t" "http://169.254.169.254/latest/meta-data/$1"
+              }
+              INSTANCE_ID=$(imds instance-id)
+              echo "Running on $(imds instance-type) in $(imds placement/availability-zone)"
+              signal() {
+                aws cloudformation signal-resource --region ${AWS::Region} --stack-name ${AWS::StackName} \
+                  --logical-resource-id SimGroup --unique-id "$INSTANCE_ID" --status "$1" || true
+              }
+              trap 'echo "bootstrap failed (line $LINENO)"; signal FAILURE' ERR
+              set -e
+              if ! command -v aws >/dev/null; then
+                apt-get -o DPkg::Lock::Timeout=900 update -y && apt-get -o DPkg::Lock::Timeout=900 install -y unzip
+                curl -sS https://awscli.amazonaws.com/awscli-exe-linux-x86_64.zip -o /tmp/awscli.zip
+                python3 -m zipfile -e /tmp/awscli.zip /tmp && chmod -R +x /tmp/aws && /tmp/aws/install
+              fi
+              # Keep this instance when it is stopped (idle stop, or stopped by you).
+              aws autoscaling suspend-processes --region ${AWS::Region} --auto-scaling-group-name ${AWS::StackName}-isaac-sim \
+                --scaling-processes HealthCheck ReplaceUnhealthy AZRebalance
+              mkdir -p /opt/pai-sim
+              BUNDLE='${HelperBundleUrl}'
+              # Default: the copy the Part A stack made from the SHA-256-verified workshop-assets.zip.
+              [ -n "$BUNDLE" ] || BUNDLE='s3://${EpisodeBucketName}/assets/isaac-sim-assets.zip'
+              case "$BUNDLE" in
+                s3://*) aws s3 cp --region ${WsRegion} "$BUNDLE" /tmp/isaac-sim-assets.zip ;;
+                *) curl -fsSL --retry 5 "$BUNDLE" -o /tmp/isaac-sim-assets.zip ;;
+              esac
+              if [ -n '${HelperBundleUrl}' ]; then
+                # A linked bundle must match HelperBundleSha256 (an empty checksum fails too).
+                echo "${HelperBundleSha256}  /tmp/isaac-sim-assets.zip" | sha256sum -c - \
+                  || { echo "helper bundle checksum does not match HelperBundleSha256; stopping"; signal FAILURE; exit 1; }
+              else
+                # The default bundle must match the checksum the Part A stack published as an output. The
+                # output is not a file in the bucket, so someone who can write to the bucket cannot change it.
+                EXPECTED=$(aws cloudformation describe-stacks --region ${WsRegion} --stack-name ${WorkshopStackName} \
+                  --query "Stacks[0].Outputs[?OutputKey=='SimulatorBundleSha256'].OutputValue" --output text)
+                echo "$EXPECTED  /tmp/isaac-sim-assets.zip" | sha256sum -c - \
+                  || { echo "helper bundle does not match the SimulatorBundleSha256 output of ${WorkshopStackName}; stopping"; signal FAILURE; exit 1; }
+              fi
+              python3 -m zipfile -e /tmp/isaac-sim-assets.zip /opt/pai-sim
+              cat > /opt/pai-sim/sim.env <<EOF
+              AWS_REGION=${AWS::Region}
+              WORKSHOP_REGION=${WsRegion}
+              STACK_NAME=${AWS::StackName}
+              WORKSHOP_STACK=${WorkshopStackName}
+              EPISODE_BUCKET=${EpisodeBucketName}
+              IDLE_STOP_MINUTES=${IdleStopMinutes}
+              DESKTOP_SECRET=${DesktopLoginSecret}
+              EOF
+              bash /opt/pai-sim/scripts/bootstrap.sh
+              signal SUCCESS
+            - WsRegion: !If [HasWorkshopRegion, !Ref WorkshopRegion, !Ref 'AWS::Region']
+  # One instance. The GPU type is chosen by its attributes, not from a fixed list, so the
+  # stack works in any Region that offers some of these types: NVIDIA L4 (g6), A10G (g5) or
+  # L40S (g6e), 8 to 16 vCPUs and 32 to 64 GiB. That is g6.2xlarge, g5.2xlarge, g6.4xlarge,
+  # g5.4xlarge and g6e.2xlarge, where offered. The group launches the cheapest type with free
+  # capacity in any of the three zones, and keeps retrying until the 90-minute creation timeout.
+  SimGroup:
+    Type: AWS::AutoScaling::AutoScalingGroup
+    DependsOn: [PrivateDefaultRoute, PrivateSubnetARoutes, PrivateSubnetBRoutes, PrivateSubnetCRoutes]
+    CreationPolicy:
+      ResourceSignal:
+        Count: 1
+        Timeout: PT90M
+    Properties:
+      AutoScalingGroupName: !Sub '${AWS::StackName}-isaac-sim'
+      MinSize: '1'
+      MaxSize: '1'
+      DesiredCapacity: '1'
+      VPCZoneIdentifier: [!Ref PrivateSubnetA, !Ref PrivateSubnetB, !Ref PrivateSubnetC]
+      MixedInstancesPolicy:
+        InstancesDistribution:
+          OnDemandAllocationStrategy: lowest-price
+          OnDemandBaseCapacity: 1
+          OnDemandPercentageAboveBaseCapacity: 100
+        LaunchTemplate:
+          LaunchTemplateSpecification:
+            LaunchTemplateId: !Ref SimLaunchTemplate
+            Version: !GetAtt SimLaunchTemplate.LatestVersionNumber
+          Overrides:
+            - InstanceRequirements:
+                VCpuCount: { Min: 8, Max: 16 }
+                MemoryMiB: { Min: 32768, Max: 65536 }
+                AcceleratorTypes: [gpu]
+                AcceleratorManufacturers: [nvidia]
+                AcceleratorCount: { Min: 1, Max: 1 }
+                AllowedInstanceTypes: ['g6.*', 'g5.*', 'g6e.*']
+                BareMetal: excluded
+                BurstablePerformance: excluded
+                # Allow every matching type, even if it costs more than the cheapest one.
+                OnDemandMaxPricePercentageOverLowestPrice: 999999
+      Tags:
+        - { Key: Name, Value: !Sub '${AWS::StackName}-isaac-sim', PropagateAtLaunch: true }
+        - { Key: project, Value: pai-edge-workshop, PropagateAtLaunch: true }
+
+Outputs:
+  TunnelCommand:
+    Description: Run this in a terminal (AWS CLI with the Session Manager plugin) and keep it running, then open DesktopUrl.
+    Value: !Sub >-
+      aws ssm start-session --region ${AWS::Region} --document-name AWS-StartPortForwardingSession
+      --parameters '{"portNumber":["8080"],"localPortNumber":["8080"]}'
+      --target "$(aws ec2 describe-instances --region ${AWS::Region}
+      --filters Name=tag:aws:autoscaling:groupName,Values=${AWS::StackName}-isaac-sim Name=instance-state-name,Values=running
+      --query 'Reservations[0].Instances[0].InstanceId' --output text)"
+  DesktopUrl:
+    Description: The simulator's remote desktop, through the tunnel. Sign in as ubuntu with the DesktopPasswordSecret password.
+    Value: http://localhost:8080
+  DesktopPasswordSecret:
+    Description: Secrets Manager secret with the remote desktop password (user ubuntu).
+    Value: !Sub 'pai-edge-workshop-sim-login-${AWS::StackName}'
+  InstanceListUrl:
+    Description: Your simulator instance in the EC2 console. Start it here again after it stops for being idle, or Connect > Session Manager for a terminal.
+    Value: !Sub 'https://${AWS::Region}.console.aws.amazon.com/ec2/home?region=${AWS::Region}#Instances:tag:aws:autoscaling:groupName=${AWS::StackName}-isaac-sim'
+  AutoScalingGroupName:
+    Description: Shows which instance type and zone were used (Activity tab), including capacity retries.
+    Value: !Sub '${AWS::StackName}-isaac-sim'
+  EpisodeUploadLocation:
+    Description: Where uploaded episodes land.
+    Value: !Sub 's3://${EpisodeBucketName}/raw-episodes/'
